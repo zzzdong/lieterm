@@ -250,7 +250,7 @@ struct Root {
 }
 
 impl Widget for Root {
-    fn view(&self, theme: &UiTheme) -> ViewNode {
+    fn view(&self, theme: &UiTheme, _ctx: &mut dyn zzzui::widget::ViewContext) -> ViewNode {
         let shared = self.shared.lock().expect("shared lock");
         let width = shared.width.max(1.0);
         let height = shared.height.max(1.0);
@@ -266,21 +266,19 @@ impl Widget for Root {
             let terminal = KeyCapture::new()
                 .size(capture_width, area)
                 .ime(shared.ime)
-                .view(theme);
+                .render(theme);
             let body = if shared.sftp.open {
-                Row::new()
-                    .width(width)
-                    .height(area)
-                    .view(theme)
-                    .with_children([self.sftp_sidebar_view(theme, area, &shared.sftp), terminal])
+                Row::new().width(width).height(area).show(
+                    theme,
+                    [self.sftp_sidebar_view(theme, area, &shared.sftp), terminal],
+                )
             } else {
                 terminal
             };
             Column::new()
                 .width(width)
                 .height(height)
-                .view(theme)
-                .with_children([menubar, body, self.status_view(theme, &shared)])
+                .show(theme, [menubar, body, self.status_view(theme, &shared)])
         } else {
             let hint = if shared.screen == Screen::Connecting {
                 "正在连接…".to_owned()
@@ -293,14 +291,15 @@ impl Widget for Root {
                 .width(width)
                 .height(height)
                 .background(theme.bg(BgToken::Page))
-                .view(theme)
-                .with_children([
-                    menubar,
-                    Center::new()
-                        .grow(1.0)
-                        .view(theme)
-                        .with_children([Label::new(hint).view(theme)]),
-                ])
+                .show(
+                    theme,
+                    [
+                        menubar,
+                        Center::new()
+                            .grow(1.0)
+                            .show(theme, [Label::new(hint).render(theme)]),
+                    ],
+                )
         }
     }
 
@@ -634,16 +633,19 @@ impl Root {
     /// SFTP 侧边栏：远端路径 + 目录列表 + 本地文件 + 上传/下载按钮。
     fn sftp_sidebar_view(&self, theme: &UiTheme, height: f64, sftp: &SftpState) -> ViewNode {
         let mut children: Vec<ViewNode> = vec![
-            Label::new("SFTP").size(14.0).view(theme),
+            Label::new("SFTP").size(14.0).render(theme),
             TextField::new(sftp.path.clone())
                 .width(SIDEBAR_WIDTH - 24.0)
                 .with_key(Act::SftpPath)
-                .view(theme),
-            Row::new().gap(6.0).view(theme).with_children([
-                Button::new("↑ 上级").with_key(Act::SftpUp).view(theme),
-                Button::new("刷新").with_key(Act::SftpRefresh).view(theme),
-                Button::new("进入").with_key(Act::SftpEnter).view(theme),
-            ]),
+                .render(theme),
+            Row::new().gap(6.0).show(
+                theme,
+                [
+                    Button::new("↑ 上级").with_key(Act::SftpUp).render(theme),
+                    Button::new("刷新").with_key(Act::SftpRefresh).render(theme),
+                    Button::new("进入").with_key(Act::SftpEnter).render(theme),
+                ],
+            ),
         ];
 
         let mut rows = Vec::new();
@@ -687,28 +689,35 @@ impl Root {
                         .with_style(style),
                 )
                 .with_slot(Some(SFTP_ENTRY_BASE + index as LocalKey))
-                .child(passthrough(Label::new(text).size(12.0).view(theme))),
+                .child(passthrough(Label::new(text).size(12.0).render(theme))),
             );
         }
-        children.push(Scroll::new().grow(1.0).view(theme).with_children(rows));
+        children.push(Scroll::new().grow(1.0).show(theme, rows));
 
         children.push(
             TextField::new(sftp.local_path.clone())
                 .width(SIDEBAR_WIDTH - 24.0)
                 .with_key(Act::SftpLocal)
-                .view(theme),
+                .render(theme),
         );
-        children.push(Row::new().gap(6.0).view(theme).with_children([
-            Button::new("上传").with_key(Act::SftpUpload).view(theme),
-            Button::new("下载").with_key(Act::SftpDownload).view(theme),
-            Button::new("关闭").with_key(Act::SftpClose).view(theme),
-        ]));
+        children.push(
+            Row::new().gap(6.0).show(
+                theme,
+                [
+                    Button::new("上传").with_key(Act::SftpUpload).render(theme),
+                    Button::new("下载")
+                        .with_key(Act::SftpDownload)
+                        .render(theme),
+                    Button::new("关闭").with_key(Act::SftpClose).render(theme),
+                ],
+            ),
+        );
         if !sftp.notice.is_empty() {
             children.push(
                 Label::new(sftp.notice.clone())
                     .size(12.0)
                     .color(theme.text(TextToken::Secondary))
-                    .view(theme),
+                    .render(theme),
             );
         }
 
@@ -718,8 +727,7 @@ impl Root {
             .background(theme.bg(BgToken::Container))
             .padding(8.0)
             .gap(6.0)
-            .view(theme)
-            .with_children(children)
+            .show(theme, children)
     }
 
     /// 连接参数：终端与 SFTP 都用它，避免两边字段不一致。
@@ -880,17 +888,14 @@ impl Root {
             Color::rgb(0xdd, 0xdd, 0xdd)
         };
         if !active {
-            style.visual = style.visual.with_override(
-                InteractionState::Hovered,
-                VisualOverrides {
-                    background: Some(Color::rgb(0x3a, 0x3a, 0x3a)),
-                    ..VisualOverrides::default()
-                },
-            );
+            style = style.hovered(VisualOverrides {
+                background: Some(Color::rgb(0x3a, 0x3a, 0x3a)),
+                ..VisualOverrides::default()
+            });
         }
         ViewNode::new(Decl::div(child_key(ROOT_KEY, act.local())).with_style(style))
-            .with_slot(Some(act.local()))
-            .child(passthrough(Label::new(label).view(theme)))
+            .with_slot(act.local())
+            .child(passthrough(Label::new(label).render(theme)))
     }
 
     fn status_view(&self, theme: &UiTheme, shared: &Shared) -> ViewNode {
@@ -898,11 +903,13 @@ impl Root {
             .height(STATUS_HEIGHT)
             .background(Color::rgb(0x28, 0x28, 0x28))
             .padding_edges(Edges::new(5.0, 8.0, 0.0, 8.0))
-            .view(theme)
-            .with_children([Label::new(shared.status.clone())
-                .size(13.0)
-                .color(Color::rgb(0xd0, 0xd0, 0xd0))
-                .view(theme)])
+            .show(
+                theme,
+                [Label::new(shared.status.clone())
+                    .size(13.0)
+                    .color(Color::rgb(0xd0, 0xd0, 0xd0))
+                    .render(theme)],
+            )
     }
 
     /// 下拉框外观的 shell 选择器（点击展开 `Menu` 浮层）。
@@ -945,7 +952,7 @@ impl Root {
         ViewNode::new(Decl::div(key).with_style(style))
             .with_slot(Some(Act::Shell.local()))
             .child(passthrough(
-                Label::new(SHELLS[self.shell.min(SHELLS.len() - 1)].0).view(theme),
+                Label::new(SHELLS[self.shell.min(SHELLS.len() - 1)].0).render(theme),
             ))
             .child(passthrough(ViewNode::new(arrow.with_style(arrow_style))))
     }
@@ -955,60 +962,81 @@ impl Root {
             Tabs::new(["本地终端", "SSH"])
                 .selected(self.tab)
                 .with_key(Act::Tabs)
-                .view(theme),
+                .render(theme),
         ];
 
         if self.tab == 0 {
-            body.push(Column::new().gap(8.0).view(theme).with_children([
-                Label::new("本地 Shell").view(theme),
-                self.shell_select(theme),
-            ]));
+            body.push(Column::new().gap(8.0).show(
+                theme,
+                [
+                    Label::new("本地 Shell").render(theme),
+                    self.shell_select(theme),
+                ],
+            ));
         } else {
             body.push(
-                Column::new().gap(8.0).view(theme).with_children([
-                    Row::new().gap(8.0).view(theme).with_children([
-                        Label::new("主机").view(theme),
-                        TextField::new(self.host.clone())
-                            .width(300.0)
-                            .with_key(Act::Host)
-                            .view(theme),
-                    ]),
-                    Row::new().gap(8.0).view(theme).with_children([
-                        Label::new("端口").view(theme),
-                        TextField::new(self.port.clone())
-                            .width(300.0)
-                            .with_key(Act::Port)
-                            .view(theme),
-                    ]),
-                    Row::new().gap(8.0).view(theme).with_children([
-                        Label::new("用户").view(theme),
-                        TextField::new(self.user.clone())
-                            .width(300.0)
-                            .with_key(Act::User)
-                            .view(theme),
-                    ]),
-                    Row::new().gap(8.0).view(theme).with_children([
-                        Label::new("密码").view(theme),
-                        TextField::new(self.password.clone())
-                            .width(300.0)
-                            .password(true)
-                            .with_key(Act::Password)
-                            .view(theme),
-                    ]),
-                    Row::new().gap(8.0).view(theme).with_children([
-                        Label::new("密钥").view(theme),
-                        TextField::new(self.identity.clone())
-                            .width(300.0)
-                            .with_key(Act::Identity)
-                            .view(theme),
-                    ]),
-                    Label::new(
-                        "密钥可留空：自动尝试 ~/.ssh/id_ed25519 等，或由 ~/.ssh/config 提供",
-                    )
-                    .size(12.0)
-                    .color(theme.text(TextToken::Secondary))
-                    .view(theme),
-                ]),
+                Column::new().gap(8.0).show(
+                    theme,
+                    [
+                        Row::new().gap(8.0).show(
+                            theme,
+                            [
+                                Label::new("主机").render(theme),
+                                TextField::new(self.host.clone())
+                                    .width(300.0)
+                                    .with_key(Act::Host)
+                                    .render(theme),
+                            ],
+                        ),
+                        Row::new().gap(8.0).show(
+                            theme,
+                            [
+                                Label::new("端口").render(theme),
+                                TextField::new(self.port.clone())
+                                    .width(300.0)
+                                    .with_key(Act::Port)
+                                    .render(theme),
+                            ],
+                        ),
+                        Row::new().gap(8.0).show(
+                            theme,
+                            [
+                                Label::new("用户").render(theme),
+                                TextField::new(self.user.clone())
+                                    .width(300.0)
+                                    .with_key(Act::User)
+                                    .render(theme),
+                            ],
+                        ),
+                        Row::new().gap(8.0).show(
+                            theme,
+                            [
+                                Label::new("密码").render(theme),
+                                TextField::new(self.password.clone())
+                                    .width(300.0)
+                                    .password(true)
+                                    .with_key(Act::Password)
+                                    .render(theme),
+                            ],
+                        ),
+                        Row::new().gap(8.0).show(
+                            theme,
+                            [
+                                Label::new("密钥").render(theme),
+                                TextField::new(self.identity.clone())
+                                    .width(300.0)
+                                    .with_key(Act::Identity)
+                                    .render(theme),
+                            ],
+                        ),
+                        Label::new(
+                            "密钥可留空：自动尝试 ~/.ssh/id_ed25519 等，或由 ~/.ssh/config 提供",
+                        )
+                        .size(12.0)
+                        .color(theme.text(TextToken::Secondary))
+                        .render(theme),
+                    ],
+                ),
             );
         }
 
@@ -1018,17 +1046,17 @@ impl Root {
                 Label::new(shared.label.clone())
                     .size(12.0)
                     .color(Color::rgb(0xd5, 0x49, 0x49))
-                    .view(theme),
+                    .render(theme),
             );
         }
 
         Dialog::new("新建连接")
             .key(child_key(owner, DIALOG_SLOT))
             .width(520.0)
-            .content(Column::new().gap(12.0).view(theme).with_children(body))
+            .content(Column::new().gap(12.0).show(theme, body))
             .actions([
-                Button::new("取消").with_key(Act::Cancel).view(theme),
-                Button::new("连接").with_key(Act::Connect).view(theme),
+                Button::new("取消").with_key(Act::Cancel).render(theme),
+                Button::new("连接").with_key(Act::Connect).render(theme),
             ])
             .build(owner, theme)
     }
@@ -1235,7 +1263,7 @@ impl AppHandler for LietermApp {
             open_menu: None,
             shell_open: false,
         };
-        ctx.runtime.app_mut().mount(root);
+        ctx.runtime.ui_mut().mount(root);
     }
 
     fn window_opened(&mut self, ctx: &mut WindowContext<'_>) {

@@ -44,7 +44,7 @@ fn has_text(node: &ViewNode, needle: &str) -> bool {
 
 #[test]
 fn session_view_declares_a_key_capture_and_status_bar() {
-    let view = root_with(Screen::Session, "lieterm | 80×24", false).view(&UiTheme::default());
+    let view = root_with(Screen::Session, "lieterm | 80×24", false).render(&UiTheme::default());
     assert!(has_passive(&view), "终端画面必须有一个被动键盘捕获面");
     assert!(has_text(&view, "80×24"), "状态栏文本必须进声明树");
     assert!(!has_text(&view, "新建连接"), "会话界面不应包含对话框提示");
@@ -52,7 +52,7 @@ fn session_view_declares_a_key_capture_and_status_bar() {
 
 #[test]
 fn idle_view_prompts_for_a_new_connection() {
-    let view = root_with(Screen::Idle, "", false).view(&UiTheme::default());
+    let view = root_with(Screen::Idle, "", false).render(&UiTheme::default());
     assert!(!has_passive(&view), "没有会话时没有捕获面");
     assert!(has_text(&view, "文件 > 新建连接"), "空页提示入口");
 }
@@ -70,7 +70,7 @@ fn dialog_is_modal_and_offers_local_and_ssh_tabs() {
 
 #[test]
 fn menu_bar_declares_the_three_menus() {
-    let view = root_with(Screen::Idle, "", false).view(&UiTheme::default());
+    let view = root_with(Screen::Idle, "", false).render(&UiTheme::default());
     for label in ["文件", "会话", "帮助"] {
         assert!(has_text(&view, label), "菜单栏缺少 {label}");
     }
@@ -92,7 +92,7 @@ fn sftp_sidebar_declares_browsing_and_transfer_controls() {
         shared.sftp.notice = "就绪".to_owned();
     }
 
-    let view = root.view(&UiTheme::default());
+    let view = root.render(&UiTheme::default());
     for label in [
         "SFTP", "进入", "上传", "下载", "关闭", "/home", "demo.txt", "就绪",
     ] {
