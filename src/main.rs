@@ -6,6 +6,7 @@ mod sftp;
 mod ssh;
 mod ssh_config;
 mod term;
+mod ui;
 
 use anyhow::Result;
 use zzzui::platform::{WindowOptions, run};

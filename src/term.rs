@@ -14,7 +14,7 @@ use alacritty_terminal::{
     vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Processor, Rgb},
 };
 use zzzui::{
-    element::ImageData,
+    dom::ImageData,
     geom::{Color, Point, rect},
     render::{Element, FillStrokeStyle, Scene, SceneNode, VelloPixmapRenderer},
     text::{
