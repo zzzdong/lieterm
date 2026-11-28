@@ -10,7 +10,7 @@ use zzzui::dom::{
 use zzzui::geom::{Color, Corners, Edges, Size};
 use zzzui::widget::{
     BgToken, BorderToken, Button, Ctx, MenuBar, MenuBarAction, MenuItem, MenuItemAction,
-    OverlayHandle, Row, Scroll, Shade, Tabs, TextField, TextToken, Widget,
+    OverlayHandle, Row, Scroll, Shade, Tabs, TabsTheme, TextField, TextToken, Widget,
 };
 
 use crate::app::{SHELLS, Screen, Shared, UiAction};
@@ -453,7 +453,13 @@ impl Root {
                 .fit_content(),
         );
         cx.set_style(handle.root, panel_style(cx, true));
-        let tabs = Tabs::build(cx, handle.root, &["本地终端", "SSH"], self.tab, false);
+        let tabs = Tabs::build(
+            cx,
+            handle.root,
+            &["本地终端", "SSH"],
+            self.tab,
+            TabsTheme::Normal,
+        );
         let body = cx.create_child(handle.root, NodeData::Div);
         let mut body_style = Style::default();
         body_style.layout.direction = zzzui::dom::FlexDirection::Column;
