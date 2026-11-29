@@ -1813,6 +1813,7 @@ impl Component for Root {
             dialog_open,
             scale,
             mut dirty,
+            session_count,
         ) = {
             let mut shared = self.shared.lock().expect("shared lock");
             (
@@ -1830,6 +1831,7 @@ impl Component for Root {
                 shared.dialog_open,
                 shared.scale.max(0.01),
                 std::mem::take(&mut shared.term_dirty),
+                shared.sessions.len(),
             )
         };
         if screen != self.last_screen
@@ -1932,8 +1934,12 @@ impl Component for Root {
         if let Ok(mut terminal) = terminal.lock() {
             terminal.render(px_width, px_height, scale, 0.0, 0.0);
             if trace {
+                let (history, image_bytes) = terminal.memory_stats();
                 eprintln!(
-                    "[lieterm] image={}x{} received={} screen_lines={} cols={} rows={} render={:.2}ms",
+                    "[lieterm] sessions={} history={} image_kb={} image={}x{} received={} screen_lines={} cols={} rows={} render={:.2}ms",
+                    session_count,
+                    history,
+                    image_bytes / 1024,
                     px_width,
                     px_height,
                     terminal.received(),

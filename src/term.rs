@@ -30,6 +30,9 @@ pub const STATUS_HEIGHT: f64 = 26.0;
 const DEFAULT_BG: [u8; 3] = [0x1c, 0x1c, 0x1c];
 const DEFAULT_FG: [u8; 3] = [0xcc, 0xcc, 0xcc];
 
+/// 单个会话保留的回滚行数。alacritty 默认 10000 行，200 列时单个 Term 的网格可达 ~100 MB。
+const SCROLLBACK_LINES: usize = 2000;
+
 #[derive(Clone, Copy)]
 struct CellView {
     /// 列号（网格位置）。终端必须按列定位，不能依赖文本自然排版。
@@ -99,6 +102,8 @@ pub struct Terminal {
     cols: usize,
     rows: usize,
     image: Option<ImageData>,
+    /// 跨帧复用的行缓冲（不清空分配容量）。
+    row_buffer: Vec<Vec<CellView>>,
     title: Arc<Mutex<Option<String>>>,
     cursor_visible: bool,
     received: usize,
@@ -109,7 +114,10 @@ impl Terminal {
         let size = TermSize { cols, rows };
         let title = Arc::new(Mutex::new(None));
         let term = Term::new(
-            TermConfig::default(),
+            TermConfig {
+                scrolling_history: SCROLLBACK_LINES,
+                ..TermConfig::default()
+            },
             &size,
             TitleListener {
                 title: Arc::clone(&title),
@@ -128,6 +136,7 @@ impl Terminal {
             cols,
             rows,
             image: None,
+            row_buffer: Vec::new(),
             title,
             cursor_visible: true,
             received: 0,
@@ -178,6 +187,14 @@ impl Terminal {
         self.received
     }
 
+    /// 回滚行数与当前位图字节数（诊断用）。
+    pub fn memory_stats(&self) -> (usize, usize) {
+        (
+            self.term.grid().history_size(),
+            self.image.as_ref().map_or(0, |image| image.pixels.len()),
+        )
+    }
+
     /// 终端显示的行数（诊断用）。
     pub fn screen_lines(&self) -> usize {
         self.term.grid().screen_lines()
@@ -226,7 +243,10 @@ impl Terminal {
         let content = self.term.renderable_content();
         let visible_rows = self.term.grid().screen_lines().min(self.rows);
         let offset = content.display_offset;
-        let mut rows: Vec<Vec<CellView>> = vec![Vec::with_capacity(self.cols); visible_rows];
+        self.row_buffer.clear();
+        self.row_buffer
+            .resize_with(visible_rows, || Vec::with_capacity(self.cols));
+        let rows = &mut self.row_buffer;
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + offset as i32;
             let col = indexed.point.column.0;
@@ -508,6 +528,33 @@ mod tests {
             to_zzz_color(AnsiColor::Indexed(255), DEFAULT_FG),
             Color::rgb(238, 238, 238)
         );
+    }
+
+    #[test]
+    fn scrollback_is_bounded() {
+        let mut term = Terminal::new(20, 5, "monospace".to_owned(), 8.0);
+        let mut bytes = Vec::new();
+        for index in 0..(SCROLLBACK_LINES + 500) {
+            bytes.extend_from_slice(format!("line {index}\r\n").as_bytes());
+        }
+        term.advance(&bytes);
+        let (history, _) = term.memory_stats();
+        assert!(history > 0, "确实产生了回滚");
+        assert!(
+            history <= SCROLLBACK_LINES,
+            "history={history} 不应超过 {SCROLLBACK_LINES}"
+        );
+    }
+
+    #[test]
+    fn row_buffer_capacity_is_reused() {
+        let mut term = Terminal::new(80, 24, "monospace".to_owned(), 8.0);
+        term.render(960, 640, 1.0, 0.0, 0.0);
+        let capacity: usize = term.row_buffer.iter().map(Vec::capacity).sum();
+        assert!(capacity > 0, "行缓冲已分配");
+        term.render(960, 640, 1.0, 0.0, 0.0);
+        let after: usize = term.row_buffer.iter().map(Vec::capacity).sum();
+        assert_eq!(after, capacity, "重复渲染不重新分配行缓冲");
     }
 
     #[test]

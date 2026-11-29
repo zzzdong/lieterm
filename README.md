@@ -108,6 +108,13 @@ cargo run --release
 5. `WindowOpener::redraw(id)`：后台线程安全地把窗口排进重绘；真正的失效由写方上报到
    `Shared::term_dirty`，Component 在 `tick` 里消费。
 
+## 内存与性能诊断
+
+- 每个终端会话保留 2000 行回滚（`SCROLLBACK_LINES`）；alacritty 默认 10000 行，200 列时单个 Term 的网格可达约 100 MB，多会话线性叠加。
+- 终端行缓冲跨帧复用（`row_buffer`），避免每帧重建 `Vec<Vec<CellView>>`。
+- `LIETERM_TRACE=1` 的日志输出 `sessions` / `history` / `image_kb` / `render`，用于定位内存与帧时间。
+- 尚未做脏行渲染：终端持续输出时仍会每帧重建整屏 Scene 与像素缓冲。
+
 ## 当前限制
 
 - 尚未接入 Pageant / ssh-agent、证书认证、`ProxyJump` 与 `~/.ssh/config` 的 `Include` / `Match`。
