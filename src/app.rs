@@ -4,6 +4,7 @@
 //! 菜单栏的「文件 / 会话 / 帮助」下拉与 shell 下拉都走 zzzui 的 `MenuItem` 浮层；
 //! 终端像素是 Widget 树内的 `NodeData::Image`，不再是整窗底图。
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
@@ -15,6 +16,7 @@ use crate::{
     local, sftp,
     sftp::SftpAction,
     ssh,
+    ssh::SshConnection,
     ssh::{AuthOptions, ConnectOptions},
     term::{self, Terminal},
     ui::Root,
@@ -102,8 +104,10 @@ pub enum UiAction {
     Disconnect(SessionId),
     /// 切换活动标签。
     Select(SessionId),
-    /// 复制 SSH 会话配置并新建标签。
+    /// 复制 SSH 会话配置并新建标签（重新建 TCP 连接）。
     Duplicate(SessionId),
+    /// 在同一 SSH 连接上开一个新 shell channel。
+    DuplicateChannel(SessionId),
     /// 关闭窗口。
     Quit,
     Scroll {
@@ -375,6 +379,8 @@ pub struct LietermApp {
     /// 当前 SFTP 任务的请求通道（`None` 表示未打开）。
     sftp_actions: Option<UnboundedSender<SftpAction>>,
     bridge: Bridge,
+    /// 已建立认证的 SSH 连接；复制 channel 时复用。
+    ssh_connections: Arc<Mutex<HashMap<SessionId, Arc<SshConnection>>>>,
     /// 新建标签复用的字体配置。
     family: String,
     cell_width: f64,
@@ -414,6 +420,7 @@ impl LietermApp {
             events_rx,
             sftp_actions: None,
             bridge,
+            ssh_connections: Arc::new(Mutex::new(HashMap::new())),
             family,
             cell_width,
             runtime,
@@ -502,6 +509,29 @@ impl LietermApp {
     }
 
     fn close_session(&mut self, id: SessionId) {
+        if let Ok(mut map) = self.ssh_connections.lock()
+            && let Some(connection) = map.remove(&id)
+            && connection.active_channels() > 0
+        {
+            // 复制出的 channel 仍活着：把连接登记转给同主机的另一个标签。
+            let heir = self.shared.lock().ok().and_then(|shared| {
+                shared
+                    .sessions
+                    .iter()
+                    .find(|session| {
+                        session.id != id
+                            && matches!(
+                                &session.kind,
+                                SessionKind::Ssh { options }
+                                    if connection.matches_host(&options.host, options.port)
+                            )
+                    })
+                    .map(|session| session.id)
+            });
+            if let Some(heir) = heir {
+                map.insert(heir, connection);
+            }
+        }
         let mut should_close_sftp = false;
         if let Ok(mut shared) = self.shared.lock() {
             let Some(index) = shared.sessions.iter().position(|item| item.id == id) else {
@@ -644,12 +674,79 @@ impl LietermApp {
         {
             shared.input = slot;
         }
+        let connections = Arc::clone(&self.ssh_connections);
         ssh::spawn(
             &self.runtime,
             options,
             input_rx,
             self.bridge.for_session(session),
+            move |connection| {
+                if let Ok(mut map) = connections.lock() {
+                    map.insert(session, connection);
+                }
+            },
         );
+    }
+
+    fn duplicate_channel(&mut self, id: SessionId) {
+        let (connection, options, title) = {
+            let Ok(shared) = self.shared.lock() else {
+                return;
+            };
+            let Some(session) = shared.sessions.iter().find(|item| item.id == id) else {
+                return;
+            };
+            let SessionKind::Ssh { options } = &session.kind else {
+                return;
+            };
+            let connection = self
+                .ssh_connections
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&id).cloned());
+            let Some(connection) = connection else {
+                return;
+            };
+            (
+                connection,
+                (**options).clone(),
+                format!(
+                    "{}@{}:{} (channel)",
+                    options.user, options.host, options.port
+                ),
+            )
+        };
+        let new_id = self.new_session(
+            SessionKind::Ssh {
+                options: Box::new(options.clone()),
+            },
+            title,
+        );
+        let (input_tx, input_rx) = unbounded_channel();
+        let mut slot = None;
+        if let Ok(mut shared) = self.shared.lock()
+            && let Some(target) = shared.sessions.iter_mut().find(|item| item.id == new_id)
+        {
+            let (cols, rows) = target
+                .terminal
+                .lock()
+                .map(|terminal| (terminal.cols(), terminal.rows()))
+                .unwrap_or((80, 24));
+            *target.input.lock().expect("input slot 未中毒") = Some(input_tx);
+            slot = Some((Arc::clone(&target.input), cols, rows));
+        }
+        if let Some((input, cols, rows)) = slot
+            && let Ok(mut shared) = self.shared.lock()
+        {
+            shared.input = input;
+            connection.spawn_channel(
+                &self.runtime,
+                cols as u32,
+                rows as u32,
+                input_rx,
+                self.bridge.for_session(new_id),
+            );
+        }
     }
 
     fn duplicate_session(&mut self, id: SessionId) {
@@ -774,6 +871,7 @@ impl AppHandler for LietermApp {
                 UiAction::Disconnect(session) => self.close_session(session),
                 UiAction::Select(session) => self.select_session(session),
                 UiAction::Duplicate(session) => self.duplicate_session(session),
+                UiAction::DuplicateChannel(session) => self.duplicate_channel(session),
                 UiAction::Quit => {
                     ctx.opener.close(ctx.id);
                     return;

@@ -15,7 +15,9 @@ use zzzui::widget::{
     Widget,
 };
 
-use crate::app::{SHELLS, SavedSession, Screen, SessionId, Shared, UiAction, save_saved_sessions};
+use crate::app::{
+    SHELLS, SavedSession, Screen, SessionId, SessionKind, Shared, UiAction, save_saved_sessions,
+};
 use crate::{keys, sftp, term, term::Terminal};
 
 const MENUBAR_HEIGHT: f64 = 28.0;
@@ -105,7 +107,8 @@ struct TerminalSurface {
     root: NodeId,
     tabs: Vec<(NodeId, SessionId)>,
     tab_new: NodeId,
-    context_menu: MenuItem,
+    context_menu_local: MenuItem,
+    context_menu_ssh: MenuItem,
     context_target: Option<SessionId>,
     image: NodeId,
     capture: NodeId,
@@ -828,12 +831,19 @@ impl Root {
         }
         let tab_new = icon_only_button(cx, tab_bar, Icon::Plus, "新建连接").root;
 
-        let mut context_menu = MenuItem::build(cx, root, "", &["复制会话", "关闭会话"]);
+        let mut context_menu_local = MenuItem::build(cx, root, "", &["复制会话", "关闭会话"]);
+        let mut context_menu_ssh = MenuItem::build(
+            cx,
+            root,
+            "",
+            &["复制会话", "复制 Channel（复用连接）", "关闭会话"],
+        );
         let mut hidden = Style::default();
         hidden.layout.width = Length::px(0.0);
         hidden.layout.height = Length::px(0.0);
         hidden.visual.pointer_events = PointerEvents::None;
-        context_menu.set_trigger_style(cx, hidden, None);
+        context_menu_local.set_trigger_style(cx, hidden.clone(), None);
+        context_menu_ssh.set_trigger_style(cx, hidden, None);
 
         let placeholder = ImageData::new(1, 1, vec![0, 0, 0, 0]).expect("1×1 透明占位合法");
         let image = cx.create_child(
@@ -872,7 +882,8 @@ impl Root {
             root,
             tabs,
             tab_new,
-            context_menu,
+            context_menu_local,
+            context_menu_ssh,
             context_target: None,
             image,
             capture,
@@ -1323,7 +1334,8 @@ impl Widget for Root {
             return EventFlow::Handled;
         }
         if let Some(surface) = &mut self.terminal_surface
-            && surface.context_menu.on_event(event, cx) == EventFlow::Handled
+            && (surface.context_menu_local.on_event(event, cx) == EventFlow::Handled
+                || surface.context_menu_ssh.on_event(event, cx) == EventFlow::Handled)
         {
             return EventFlow::Handled;
         }
@@ -1376,7 +1388,8 @@ impl Widget for Root {
             sidebar.tabs.sync(cx);
         }
         if let Some(surface) = &mut self.terminal_surface {
-            surface.context_menu.sync(cx);
+            surface.context_menu_local.sync(cx);
+            surface.context_menu_ssh.sync(cx);
         }
         if let Some(dialog) = &mut self.dialog {
             dialog.tabs.sync(cx);
@@ -1421,11 +1434,16 @@ impl Widget for Root {
         // 右键菜单由终端标签触发：先让菜单自己认领。
         let mut menu_action = None;
         let mut menu_target = None;
-        if let Some(surface) = self.terminal_surface.as_mut()
-            && surface.context_menu.is_open()
-        {
-            menu_target = surface.context_target;
-            menu_action = Some(surface.context_menu.on_command(command, cx));
+        let mut menu_ssh = false;
+        if let Some(surface) = self.terminal_surface.as_mut() {
+            if surface.context_menu_ssh.is_open() {
+                menu_ssh = true;
+                menu_target = surface.context_target;
+                menu_action = Some(surface.context_menu_ssh.on_command(command, cx));
+            } else if surface.context_menu_local.is_open() {
+                menu_target = surface.context_target;
+                menu_action = Some(surface.context_menu_local.on_command(command, cx));
+            }
         }
         if let Some(action) = menu_action
             && !matches!(action, MenuItemAction::Ignored)
@@ -1433,10 +1451,16 @@ impl Widget for Root {
             if let MenuItemAction::Selected(index) = action
                 && let Some(id) = menu_target
             {
-                if index == 0 {
-                    let _ = self.actions.send(UiAction::Duplicate(id));
-                } else {
-                    let _ = self.actions.send(UiAction::Disconnect(id));
+                match (menu_ssh, index) {
+                    (false, 0) | (true, 0) => {
+                        let _ = self.actions.send(UiAction::Duplicate(id));
+                    }
+                    (true, 1) => {
+                        let _ = self.actions.send(UiAction::DuplicateChannel(id));
+                    }
+                    _ => {
+                        let _ = self.actions.send(UiAction::Disconnect(id));
+                    }
                 }
             }
             return true;
@@ -1447,8 +1471,19 @@ impl Widget for Root {
             && let Some((_, id)) = surface.tabs.iter().find(|(node, _)| node == key)
         {
             let id = *id;
+            let is_ssh = self.shared.lock().is_ok_and(|shared| {
+                shared
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == id)
+                    .is_some_and(|session| matches!(session.kind, SessionKind::Ssh { .. }))
+            });
             surface.context_target = Some(id);
-            surface.context_menu.open_at(cx, *x, *y);
+            if is_ssh {
+                surface.context_menu_ssh.open_at(cx, *x, *y);
+            } else {
+                surface.context_menu_local.open_at(cx, *x, *y);
+            }
             return true;
         }
 

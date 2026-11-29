@@ -8,6 +8,7 @@
 //! - `~/.ssh/config` 的 `HostName` / `Port` / `User` / `IdentityFile` 作为对话框输入的兜底。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ use anyhow::{Context as _, Result, bail};
 use russh::keys::PublicKeyOrCertificate;
 use russh::keys::key::PrivateKeyWithHashAlg;
 use russh::{ChannelMsg, Disconnect, client};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::app::{Bridge, SshEvent, UiEvent};
@@ -194,93 +196,166 @@ impl client::Handler for ClientHandler {
     }
 }
 
+/// 一条已认证的 SSH 连接；可承载多个 shell channel。
+#[derive(Clone)]
+pub struct SshConnection {
+    handle: Arc<AsyncMutex<client::Handle<ClientHandler>>>,
+    label: String,
+    host_key: String,
+    channels: Arc<AtomicUsize>,
+}
+
+impl SshConnection {
+    fn new(handle: client::Handle<ClientHandler>, label: String, host: &str, port: u16) -> Self {
+        Self {
+            handle: Arc::new(AsyncMutex::new(handle)),
+            label: label.clone(),
+            host_key: format!("{host}:{port}"),
+            channels: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn matches_host(&self, host: &str, port: u16) -> bool {
+        self.host_key == format!("{host}:{port}")
+    }
+
+    pub fn active_channels(&self) -> usize {
+        self.channels.load(Ordering::SeqCst)
+    }
+
+    /// 在同一连接上开一个新的 PTY shell channel。
+    pub fn spawn_channel(
+        &self,
+        handle: &tokio::runtime::Handle,
+        cols: u32,
+        rows: u32,
+        input: UnboundedReceiver<UiEvent>,
+        bridge: Bridge,
+    ) {
+        let connection = self.clone();
+        handle.spawn(async move {
+            if let Err(err) = connection.run_channel(cols, rows, input, &bridge).await {
+                eprintln!("[lieterm] SSH channel 错误：{err:#}");
+                bridge.notify(SshEvent::Error(format!("{err:#}")));
+            }
+        });
+    }
+
+    async fn run_channel(
+        &self,
+        cols: u32,
+        rows: u32,
+        mut input: UnboundedReceiver<UiEvent>,
+        bridge: &Bridge,
+    ) -> Result<()> {
+        self.channels.fetch_add(1, Ordering::SeqCst);
+        let mut channel = {
+            let handle = self.handle.lock().await;
+            handle
+                .channel_open_session()
+                .await
+                .context("打开会话通道失败")?
+        };
+        channel
+            .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+            .await
+            .context("申请 PTY 失败")?;
+        channel
+            .request_shell(true)
+            .await
+            .context("启动 shell 失败")?;
+
+        loop {
+            tokio::select! {
+                message = channel.wait() => {
+                    match message {
+                        Some(ChannelMsg::Data { data }) => {
+                            bridge.notify(SshEvent::Data(data.to_vec()));
+                        }
+                        Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                            bridge.notify(SshEvent::Data(data.to_vec()));
+                        }
+                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                        Some(_) => {}
+                    }
+                }
+                event = input.recv() => {
+                    match event {
+                        Some(UiEvent::Input(bytes)) if bytes.is_empty() => {}
+                        Some(UiEvent::Input(bytes)) => {
+                            channel.data_bytes(bytes).await.context("发送终端输入失败")?;
+                        }
+                        Some(UiEvent::Resize { cols, rows, px_width, px_height }) => {
+                            channel.window_change(cols, rows, px_width, px_height).await?;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        let remaining = self
+            .channels
+            .fetch_sub(1, Ordering::SeqCst)
+            .saturating_sub(1);
+        if remaining == 0 {
+            let handle = self.handle.lock().await;
+            let _ = handle
+                .disconnect(Disconnect::ByApplication, "lieterm exit", "zh")
+                .await;
+            bridge.notify(SshEvent::Closed);
+        }
+        Ok(())
+    }
+}
+
 pub fn spawn(
     handle: &tokio::runtime::Handle,
     options: ConnectOptions,
     input: UnboundedReceiver<UiEvent>,
     bridge: Bridge,
+    on_ready: impl FnOnce(Arc<SshConnection>) + Send + 'static,
 ) {
     handle.spawn(async move {
-        if let Err(err) = run(options, input, &bridge).await {
-            eprintln!("[lieterm] SSH 会话错误：{err:#}");
-            bridge.notify(SshEvent::Error(format!("{err:#}")));
-            bridge.notify(SshEvent::Closed);
+        match connect_authenticated(AuthOptions {
+            host: options.host.clone(),
+            port: options.port,
+            user: options.user.clone(),
+            password: options.password.clone(),
+            identity: options.identity.clone(),
+            known_hosts: options.known_hosts.clone(),
+        })
+        .await
+        {
+            Ok((session, label)) => {
+                let connection = Arc::new(SshConnection::new(
+                    session,
+                    label,
+                    &options.host,
+                    options.port,
+                ));
+                on_ready(Arc::clone(&connection));
+                bridge.notify(SshEvent::Connected(connection.label().to_owned()));
+                if let Err(err) = connection
+                    .run_channel(options.cols, options.rows, input, &bridge)
+                    .await
+                {
+                    eprintln!("[lieterm] SSH 会话错误：{err:#}");
+                    bridge.notify(SshEvent::Error(format!("{err:#}")));
+                    bridge.notify(SshEvent::Closed);
+                }
+            }
+            Err(err) => {
+                eprintln!("[lieterm] SSH 会话错误：{err:#}");
+                bridge.notify(SshEvent::Error(format!("{err:#}")));
+                bridge.notify(SshEvent::Closed);
+            }
         }
     });
-}
-
-async fn run(
-    options: ConnectOptions,
-    mut input: UnboundedReceiver<UiEvent>,
-    bridge: &Bridge,
-) -> Result<()> {
-    let (session, label) = connect_authenticated(AuthOptions {
-        host: options.host.clone(),
-        port: options.port,
-        user: options.user.clone(),
-        password: options.password.clone(),
-        identity: options.identity.clone(),
-        known_hosts: options.known_hosts.clone(),
-    })
-    .await?;
-    bridge.notify(SshEvent::Connected(label));
-
-    // 5. PTY + shell + 双向中继。
-    let mut channel = session
-        .channel_open_session()
-        .await
-        .context("打开会话通道失败")?;
-    channel
-        .request_pty(
-            true,
-            "xterm-256color",
-            options.cols,
-            options.rows,
-            0,
-            0,
-            &[],
-        )
-        .await
-        .context("申请 PTY 失败")?;
-    channel
-        .request_shell(true)
-        .await
-        .context("启动 shell 失败")?;
-
-    loop {
-        tokio::select! {
-            message = channel.wait() => {
-                match message {
-                    Some(ChannelMsg::Data { data }) => {
-                        bridge.notify(SshEvent::Data(data.to_vec()));
-                    }
-                    Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
-                        bridge.notify(SshEvent::Data(data.to_vec()));
-                    }
-                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-                    Some(_) => {}
-                }
-            }
-            event = input.recv() => {
-                match event {
-                    Some(UiEvent::Input(bytes)) if bytes.is_empty() => {}
-                    Some(UiEvent::Input(bytes)) => {
-                        channel.data_bytes(bytes).await.context("发送终端输入失败")?;
-                    }
-                    Some(UiEvent::Resize { cols, rows, px_width, px_height }) => {
-                        channel.window_change(cols, rows, px_width, px_height).await?;
-                    }
-                    None => break,
-                }
-            }
-        }
-    }
-
-    let _ = session
-        .disconnect(Disconnect::ByApplication, "lieterm exit", "zh")
-        .await;
-    bridge.notify(SshEvent::Closed);
-    Ok(())
 }
 
 /// 密码认证之外，服务器可能只支持 keyboard-interactive：把密码回填到每个提问。
@@ -453,7 +528,13 @@ mod tests {
             cols: 80,
             rows: 24,
         };
-        let client_join = tokio::spawn(async move { run(options, input_rx, &bridge).await });
+        spawn(
+            &tokio::runtime::Handle::current(),
+            options,
+            input_rx,
+            bridge,
+            |_| {},
+        );
 
         input_tx
             .send(UiEvent::Input(b"ping\r\n".to_vec()))
@@ -500,7 +581,7 @@ mod tests {
         assert!(echo, "未收到输入回显");
 
         drop(input_tx);
-        let _ = tokio::time::timeout(Duration::from_secs(2), client_join).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), server_join).await;
         assert!(known.exists(), "known_hosts 应记录主机密钥");
     }
