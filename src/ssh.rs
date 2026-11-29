@@ -346,6 +346,7 @@ fn shellexpand(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::SessionEvent;
     use russh::client::Handler as _;
     use russh::keys::PrivateKey;
     use russh::server;
@@ -462,23 +463,34 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline && !(connected && banner && echo) {
             match tokio::time::timeout(Duration::from_millis(200), event_rx.recv()).await {
-                Ok(Some(SshEvent::Connected(label))) => {
+                Ok(Some(SessionEvent {
+                    event: SshEvent::Connected(label),
+                    ..
+                })) => {
                     assert!(label.contains("tester@127.0.0.1"), "{label}");
                     connected = true;
                 }
-                Ok(Some(SshEvent::Data(bytes))) => {
+                Ok(Some(SessionEvent {
+                    event: SshEvent::Data(bytes),
+                    ..
+                })) => {
                     let text = String::from_utf8_lossy(&bytes);
                     banner |= text.contains("hello from ssh");
                     echo |= text.contains("ping");
                 }
-                Ok(Some(SshEvent::Error(err))) => panic!("SSH 错误：{err}"),
-                Ok(Some(
-                    SshEvent::SftpReady { .. }
-                    | SshEvent::SftpListing { .. }
-                    | SshEvent::SftpNotice(_)
-                    | SshEvent::SftpError(_),
-                ))
-                | Ok(Some(SshEvent::Closed))
+                Ok(Some(SessionEvent {
+                    event: SshEvent::Error(err),
+                    ..
+                })) => panic!("SSH 错误：{err}"),
+                Ok(Some(SessionEvent {
+                    event:
+                        SshEvent::SftpReady { .. }
+                        | SshEvent::SftpListing { .. }
+                        | SshEvent::SftpNotice(_)
+                        | SshEvent::SftpError(_)
+                        | SshEvent::Closed,
+                    ..
+                }))
                 | Ok(None)
                 | Err(_) => {}
             }

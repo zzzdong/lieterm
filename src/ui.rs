@@ -1,24 +1,32 @@
 //! 终端 UI 的 retained 实现：`Root` 直接持句柄写 DOM，状态由 `tick` 从 `Shared` 取变化时同步。
 
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::time::Instant;
 
-use tokio::sync::mpsc::unbounded_channel;
 use zzzui::dom::{
-    AlignItems, EventFlow, FontSpec, JustifyContent, Length, NodeData, NodeId, OverlaySpec,
-    PointerEvents, RawCommand, Style, TextAlign, UiEvent, UiEventKind,
+    AlignItems, EventFlow, FontSpec, Icon, ImageData, ImageFit, ImageQuality, JustifyContent,
+    Length, NodeData, NodeId, OverlaySpec, PointerButton, PointerEvents, PositionType, RawCommand,
+    Style, TextAlign, UiEvent, UiEventKind,
 };
 use zzzui::geom::{Color, Corners, Edges, Size};
 use zzzui::widget::{
-    BgToken, BorderToken, Button, Ctx, MenuBar, MenuBarAction, MenuItem, MenuItemAction,
-    OverlayHandle, Row, Scroll, Shade, Tabs, TabsTheme, TextField, TextToken, Widget,
+    BgToken, BorderToken, Button, ButtonVariant, Ctx, MenuBar, MenuBarAction, MenuItem,
+    MenuItemAction, OverlayHandle, Row, Scroll, Shade, Tabs, TabsTheme, TextField, TextToken,
+    Widget,
 };
 
-use crate::app::{SHELLS, Screen, Shared, UiAction};
-use crate::{keys, sftp, term};
+use crate::app::{SHELLS, SavedSession, Screen, SessionId, Shared, UiAction, save_saved_sessions};
+use crate::{keys, sftp, term, term::Terminal};
 
 const MENUBAR_HEIGHT: f64 = 28.0;
-const SIDEBAR_WIDTH: f64 = 280.0;
+const TOOLBAR_HEIGHT: f64 = 34.0;
+const SIDEBAR_WIDTH: f64 = 260.0;
+const COMMAND_HEIGHT: f64 = 38.0;
+const TERM_TAB_HEIGHT: f64 = 30.0;
 const STATUS_HEIGHT: f64 = term::STATUS_HEIGHT;
+const TIMER_BLINK: u64 = 1;
+const TIMER_RELAYOUT: u64 = 2;
+const BLINK_SECONDS: f64 = 0.53;
 const MENUS: &[(&str, &[&str])] = &[
     ("文件", &["新建连接", "退出"]),
     ("会话", &["清屏", "断开", "SFTP 侧边栏"]),
@@ -34,11 +42,13 @@ struct DialogUi {
     fields: Option<DialogFields>,
     shell: Option<MenuItem>,
     cancel: Button,
+    save: Button,
     connect: Button,
 }
 
 #[derive(Clone, Copy)]
 struct DialogFields {
+    name: NodeId,
     host: NodeId,
     port: NodeId,
     user: NodeId,
@@ -63,11 +73,54 @@ struct SftpUi {
     last_signature: String,
 }
 
-/// 保留式终端界面：菜单栏 / 终端捕获面 / 状态栏 / 对话框 / 侧边栏。
+/// 工具栏：把菜单里的高频动作提成一行按钮。
+struct ToolbarUi {
+    new_conn: Button,
+    disconnect: Button,
+    clear: Button,
+    sidebar: Button,
+    sftp: Button,
+}
+
+/// 左侧栏：页签 + 内容区；会话页与 SFTP 页互斥显示。
+struct SidebarUi {
+    root: NodeId,
+    tabs: Tabs,
+    content: NodeId,
+    children: Vec<NodeId>,
+    new_session: NodeId,
+    session_row: Option<NodeId>,
+    saved_rows: Vec<(NodeId, usize)>,
+}
+
+/// 快捷命令行：输入框 + 发送 + 宏按钮。
+struct CommandUi {
+    field: TextField,
+    send: NodeId,
+    macros: Vec<NodeId>,
+}
+
+/// 终端画面：布局内的图像节点 + 覆盖其上的被动键盘捕获面。
+struct TerminalSurface {
+    root: NodeId,
+    tabs: Vec<(NodeId, SessionId)>,
+    tab_new: NodeId,
+    context_menu: MenuItem,
+    context_target: Option<SessionId>,
+    image: NodeId,
+    capture: NodeId,
+    last_size: Size,
+    last_scale: f64,
+    last_cols: usize,
+    last_rows: usize,
+}
+
+/// 保留式终端界面：菜单栏 / 终端画面 / 状态栏 / 对话框 / 侧边栏。
 pub struct Root {
     pub shared: Arc<Mutex<Shared>>,
     actions: std_mpsc::Sender<UiAction>,
 
+    session_name: String,
     host: String,
     port: String,
     user: String,
@@ -81,17 +134,28 @@ pub struct Root {
     body_children: Vec<NodeId>,
     status: NodeId,
     hint: NodeId,
-    terminal: Option<NodeId>,
+    terminal_surface: Option<TerminalSurface>,
     menu_bar: Option<MenuBar>,
+    toolbar: Option<ToolbarUi>,
+    sidebar_ui: Option<SidebarUi>,
+    command_ui: Option<CommandUi>,
     dialog: Option<DialogUi>,
     sftp: Option<SftpUi>,
 
+    command: String,
     last_screen: Screen,
     last_sftp_open: bool,
+    last_sidebar_open: bool,
+    last_sidebar_tab: usize,
+    last_saved_rev: u64,
+    last_sessions_rev: u64,
     last_status: String,
+    last_tab_label: String,
     last_ime: bool,
     last_width: f64,
     last_height: f64,
+    cursor_visible: bool,
+    last_click: Option<(NodeId, Instant)>,
 }
 
 impl Root {
@@ -99,6 +163,7 @@ impl Root {
         Self {
             shared,
             actions,
+            session_name: String::new(),
             host: String::new(),
             port: "22".to_owned(),
             user: String::new(),
@@ -111,16 +176,27 @@ impl Root {
             body_children: Vec::new(),
             status: NodeId::default(),
             hint: NodeId::default(),
-            terminal: None,
+            terminal_surface: None,
             menu_bar: None,
+            toolbar: None,
+            sidebar_ui: None,
+            command_ui: None,
             dialog: None,
             sftp: None,
+            command: String::new(),
             last_screen: Screen::Idle,
             last_sftp_open: false,
+            last_sidebar_open: false,
+            last_sidebar_tab: 0,
+            last_saved_rev: 0,
+            last_sessions_rev: 0,
             last_status: String::new(),
+            last_tab_label: String::new(),
             last_ime: false,
             last_width: 0.0,
             last_height: 0.0,
+            cursor_visible: true,
+            last_click: None,
         }
     }
 
@@ -141,9 +217,63 @@ impl Root {
         }
     }
 
+    fn active_id(&self) -> Option<SessionId> {
+        self.shared.lock().ok()?.active
+    }
+
+    fn active_terminal(&self) -> Option<Arc<Mutex<Terminal>>> {
+        self.shared
+            .lock()
+            .ok()?
+            .active_session()
+            .map(|session| Arc::clone(&session.terminal))
+    }
+
     fn set_dialog(&self, open: bool) {
         if let Ok(mut shared) = self.shared.lock() {
             shared.dialog_open = open;
+        }
+    }
+
+    fn send_text(&self, text: &str, submit: bool) {
+        let mut bytes = text.as_bytes().to_vec();
+        if submit {
+            bytes.push(b'\r');
+        }
+        if let Ok(shared) = self.shared.lock()
+            && let Some(session) = shared.active_session()
+            && let Ok(slot) = session.input.lock()
+            && let Some(sender) = slot.as_ref()
+        {
+            let _ = sender.send(crate::app::UiEvent::Input(bytes));
+        }
+    }
+
+    fn toggle_sftp(&mut self) {
+        let open = self
+            .shared
+            .lock()
+            .map(|shared| shared.sftp.open)
+            .unwrap_or(false);
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.sftp.open = !open;
+            if open {
+                shared.sftp.notice.clear();
+                if shared.sidebar_tab == 1 {
+                    shared.sidebar_tab = 0;
+                }
+            } else {
+                shared.sftp.notice = "正在连接 SFTP…".to_owned();
+                shared.sidebar_open = true;
+                shared.sidebar_tab = 1;
+            }
+        }
+        if open {
+            let _ = self.actions.send(UiAction::SftpClose);
+        } else {
+            let _ = self.actions.send(UiAction::SftpOpen {
+                options: self.auth_options(),
+            });
         }
     }
 
@@ -156,16 +286,10 @@ impl Root {
     fn connect(&mut self) {
         if self.tab == 0 {
             let command = SHELLS[self.shell.min(SHELLS.len() - 1)].1;
-            let _ = self.actions.send(UiAction::ConnectLocal {
+            let _ = self.actions.send(UiAction::OpenLocal {
                 shell: resolve_shell(command),
             });
         } else {
-            let (input_tx, input_rx) = unbounded_channel();
-            if let Ok(shared) = self.shared.lock()
-                && let Ok(mut slot) = shared.input.lock()
-            {
-                *slot = Some(input_tx);
-            }
             let options = crate::ssh::ConnectOptions {
                 host: self.host.clone(),
                 port: self.port.parse().unwrap_or(22),
@@ -177,15 +301,72 @@ impl Root {
                 cols: 80,
                 rows: 24,
             };
-            let _ = self.actions.send(UiAction::Connect {
-                options,
-                input: input_rx,
-            });
+            let _ = self.actions.send(UiAction::OpenSsh { options });
         }
+    }
+
+    fn save_current_session(&mut self) {
+        let name = if self.session_name.trim().is_empty() {
+            if self.tab == 0 {
+                SHELLS[self.shell.min(SHELLS.len() - 1)].0.to_owned()
+            } else {
+                self.host.clone()
+            }
+        } else {
+            self.session_name.trim().to_owned()
+        };
+        let session = SavedSession {
+            name: name.clone(),
+            kind: if self.tab == 0 { 0 } else { 1 },
+            host: if self.tab == 0 {
+                resolve_shell(SHELLS[self.shell.min(SHELLS.len() - 1)].1)
+            } else {
+                self.host.clone()
+            },
+            port: self.port.parse().unwrap_or(22),
+            user: self.user.clone(),
+            identity: self.identity.clone(),
+        };
         if let Ok(mut shared) = self.shared.lock() {
-            shared.screen = Screen::Connecting;
-            shared.dialog_open = false;
-            shared.label = "正在连接…".to_owned();
+            if let Some(existing) = shared.saved.iter_mut().find(|item| item.name == name) {
+                *existing = session;
+            } else {
+                shared.saved.push(session);
+            }
+            shared.saved_rev += 1;
+            let _ = save_saved_sessions(&shared.saved);
+        }
+    }
+
+    fn connect_saved(&mut self, index: usize) {
+        let session = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|shared| shared.saved.get(index).cloned());
+        let Some(session) = session else {
+            return;
+        };
+        if session.kind == 0 {
+            let shell = if session.host.is_empty() {
+                resolve_shell(SHELLS[self.shell.min(SHELLS.len() - 1)].1)
+            } else {
+                session.host.clone()
+            };
+            let _ = self.actions.send(UiAction::OpenLocal { shell });
+        } else {
+            let options = crate::ssh::ConnectOptions {
+                host: session.host.clone(),
+                port: session.port,
+                user: session.user.clone(),
+                password: String::new(),
+                identity: (!session.identity.trim().is_empty())
+                    .then(|| session.identity.trim().to_owned()),
+                known_hosts: None,
+                cols: 80,
+                rows: 24,
+            };
+            let _ = self.actions.send(UiAction::OpenSsh { options });
         }
     }
 
@@ -196,72 +377,66 @@ impl Root {
                 let _ = self.actions.send(UiAction::Quit);
             }
             (1, 0) => {
-                let _ = self.actions.send(UiAction::Clear);
-            }
-            (1, 1) => {
-                let _ = self.actions.send(UiAction::Disconnect);
-            }
-            (1, 2) => {
-                let open = self
-                    .shared
-                    .lock()
-                    .map(|shared| shared.sftp.open)
-                    .unwrap_or(false);
-                if open {
-                    if let Ok(mut shared) = self.shared.lock() {
-                        shared.sftp.open = false;
-                        shared.sftp.notice.clear();
-                    }
-                    let _ = self.actions.send(UiAction::SftpClose);
-                } else {
-                    if let Ok(mut shared) = self.shared.lock() {
-                        shared.sftp.open = true;
-                        shared.sftp.notice = "正在连接 SFTP…".to_owned();
-                    }
-                    let _ = self.actions.send(UiAction::SftpOpen {
-                        options: self.auth_options(),
-                    });
+                if let Some(id) = self.active_id() {
+                    let _ = self.actions.send(UiAction::Clear(id));
                 }
             }
+            (1, 1) => {
+                if let Some(id) = self.active_id() {
+                    let _ = self.actions.send(UiAction::Disconnect(id));
+                }
+            }
+            (1, 2) => self.toggle_sftp(),
             (2, 0) => self.set_label("lieterm 0.1 · zzzui 终端试作"),
             _ => {}
         }
     }
 
-    /// 重建中间区域（会话时的终端 / 侧边栏，非会话时的提示）。
+    /// 重建工作区（左侧栏 + 终端 / 空态提示）。
     fn rebuild_body(&mut self, cx: &mut Ctx<'_>) {
         for child in self.body_children.drain(..) {
             cx.remove(child);
         }
-        self.terminal = None;
+        self.terminal_surface = None;
         self.sftp = None;
-        let (screen, sftp_open, ime, width, height) = {
+        self.sidebar_ui = None;
+        let (screen, sftp_open, sidebar_open, sidebar_tab, ime, width, height) = {
             let shared = self.shared.lock().expect("shared lock");
             (
                 shared.screen,
                 shared.sftp.open,
+                shared.sidebar_open,
+                shared.sidebar_tab,
                 shared.ime,
                 shared.width.max(1.0),
                 shared.height.max(1.0),
             )
         };
-        let area = (height - MENUBAR_HEIGHT - STATUS_HEIGHT).max(1.0);
+        let mut root_style = Style::default();
+        root_style.layout.direction = zzzui::dom::FlexDirection::Column;
+        root_style.layout.width = Length::px(width);
+        root_style.layout.height = Length::px(height);
+        cx.set_style(self.root, root_style);
+
+        if sidebar_open {
+            let sidebar = self.build_sidebar(cx, self.body, sidebar_tab);
+            self.body_children.push(sidebar.root);
+            self.sidebar_ui = Some(sidebar);
+        }
+
+        let entering_session = screen == Screen::Session && self.last_screen != Screen::Session;
         if screen == Screen::Session {
-            let capture_width = if sftp_open {
-                (width - SIDEBAR_WIDTH).max(1.0)
-            } else {
-                width
-            };
-            if sftp_open {
-                let row = Row::build(cx, self.body, 0.0);
-                self.body_children.push(row.root);
-                self.build_sftp_sidebar(cx, row.root, area);
-                self.terminal = Some(self.build_terminal(cx, row.root, capture_width, area, ime));
-            } else {
-                self.terminal = Some(self.build_terminal(cx, self.body, width, area, ime));
-            }
-            if let Some(terminal) = self.terminal {
-                self.body_children.push(terminal);
+            let surface = self.build_terminal(cx, self.body, ime);
+            self.body_children.push(surface.root);
+            self.terminal_surface = Some(surface);
+            if entering_session {
+                self.cursor_visible = true;
+                if let Some(terminal) = self.active_terminal()
+                    && let Ok(mut terminal) = terminal.lock()
+                {
+                    terminal.set_cursor_visible(true);
+                }
+                cx.wake_in(BLINK_SECONDS, TIMER_BLINK);
             }
         } else {
             let hint = if screen == Screen::Connecting {
@@ -282,23 +457,399 @@ impl Root {
             self.hint = zzzui::widget::Text::build(cx, self.body, hint, FontSpec::default()).root;
             self.body_children.push(self.hint);
         }
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.term_dirty = true;
+            self.last_saved_rev = shared.saved_rev;
+            self.last_sessions_rev = shared.sessions_rev;
+        }
         self.last_screen = screen;
         self.last_sftp_open = sftp_open;
+        self.last_sidebar_open = sidebar_open;
+        self.last_sidebar_tab = sidebar_tab;
         self.last_ime = ime;
         self.last_width = width;
         self.last_height = height;
     }
 
-    fn build_terminal(
-        &self,
-        cx: &mut Ctx<'_>,
-        parent: NodeId,
-        width: f64,
-        height: f64,
-        ime: bool,
-    ) -> NodeId {
-        let node = cx.create_child(
-            parent,
+    fn build_toolbar(&self, cx: &mut Ctx<'_>, parent: NodeId) -> ToolbarUi {
+        let bar = cx.create_child(parent, NodeData::Div);
+        let mut style = Style::default();
+        style.layout.direction = zzzui::dom::FlexDirection::Row;
+        style.layout.align_items = AlignItems::Center;
+        style.layout.height = Length::px(TOOLBAR_HEIGHT);
+        style.layout.padding = Edges::new(0.0, 8.0, 0.0, 8.0);
+        style.layout.gap = Size::new(2.0, 0.0);
+        style.visual.background = cx.theme().bg(BgToken::SecondaryContainer);
+        style.visual.border_color = cx.theme().border(BorderToken::Level2);
+        style.layout.border = Edges::new(0.0, 0.0, 1.0, 0.0);
+        cx.set_style(bar, style);
+
+        let new_conn = icon_only_button(cx, bar, Icon::Plus, "新建连接");
+        toolbar_separator(cx, bar);
+        let disconnect = icon_only_button(cx, bar, Icon::Poweroff, "断开");
+        let clear = icon_only_button(cx, bar, Icon::Clear, "清屏");
+        toolbar_separator(cx, bar);
+        let sidebar = icon_only_button(cx, bar, Icon::Menu, "显示 / 隐藏侧栏");
+        let sftp = icon_only_button(cx, bar, Icon::Folder, "打开 / 关闭 SFTP");
+        ToolbarUi {
+            new_conn,
+            disconnect,
+            clear,
+            sidebar,
+            sftp,
+        }
+    }
+
+    fn build_command_bar(&self, cx: &mut Ctx<'_>, parent: NodeId) -> CommandUi {
+        let bar = cx.create_child(parent, NodeData::Div);
+        let mut style = Style::default();
+        style.layout.direction = zzzui::dom::FlexDirection::Row;
+        style.layout.align_items = AlignItems::Center;
+        style.layout.height = Length::px(COMMAND_HEIGHT);
+        style.layout.padding = Edges::new(4.0, 8.0, 4.0, 8.0);
+        style.layout.gap = Size::new(6.0, 0.0);
+        style.visual.background = cx.theme().bg(BgToken::Container);
+        style.visual.border_color = cx.theme().border(BorderToken::Level2);
+        style.layout.border = Edges::new(1.0, 0.0, 0.0, 0.0);
+        cx.set_style(bar, style);
+
+        let mut field = TextField::build(cx, bar, "快捷命令（回车或点发送）");
+        field.set_width(cx, 320.0);
+        field.set_value(cx, &self.command);
+        let send = Button::build(cx, bar, "发送").root;
+        let macros = ["清屏", "日期", "帮助"]
+            .into_iter()
+            .map(|label| {
+                let mut button = Button::build(cx, bar, label);
+                button.set_variant(cx, ButtonVariant::Text);
+                button.root
+            })
+            .collect();
+        CommandUi {
+            field,
+            send,
+            macros,
+        }
+    }
+
+    fn build_sidebar(&mut self, cx: &mut Ctx<'_>, parent: NodeId, tab: usize) -> SidebarUi {
+        let root = cx.create_child(parent, NodeData::Div);
+        let mut style = Style::default();
+        style.layout.direction = zzzui::dom::FlexDirection::Column;
+        style.layout.width = Length::px(SIDEBAR_WIDTH);
+        style.layout.padding = Edges::all(8.0);
+        style.layout.gap = Size::new(0.0, 6.0);
+        style.visual.background = cx.theme().bg(BgToken::SecondaryContainer);
+        cx.set_style(root, style);
+
+        let tabs = Tabs::build(cx, root, &["会话", "SFTP"], tab, TabsTheme::Normal);
+        let content = cx.create_child(root, NodeData::Div);
+        let mut content_style = Style::default();
+        content_style.layout.direction = zzzui::dom::FlexDirection::Column;
+        content_style.layout.flex_grow = 1.0;
+        content_style.layout.gap = Size::new(0.0, 6.0);
+        cx.set_style(content, content_style);
+
+        self.sidebar_ui = Some(SidebarUi {
+            root,
+            tabs,
+            content,
+            children: Vec::new(),
+            new_session: NodeId::default(),
+            session_row: None,
+            saved_rows: Vec::new(),
+        });
+        self.rebuild_sidebar_content(cx);
+        self.sidebar_ui.take().expect("侧栏刚建好")
+    }
+
+    fn rebuild_sidebar_content(&mut self, cx: &mut Ctx<'_>) {
+        let Some(sidebar) = self.sidebar_ui.as_mut() else {
+            return;
+        };
+        for child in sidebar.children.drain(..) {
+            cx.remove(child);
+        }
+        sidebar.new_session = NodeId::default();
+        sidebar.session_row = None;
+        sidebar.saved_rows.clear();
+        let content = sidebar.content;
+        let tab = self
+            .shared
+            .lock()
+            .map(|shared| shared.sidebar_tab)
+            .unwrap_or(0);
+
+        if tab == 1 {
+            self.build_sftp_sidebar(cx, content);
+            return;
+        }
+
+        let (screen, label) = self
+            .shared
+            .lock()
+            .map(|shared| (shared.screen, shared.label.clone()))
+            .unwrap_or((Screen::Idle, String::new()));
+        let title = zzzui::widget::Text::build(
+            cx,
+            content,
+            "会话",
+            FontSpec {
+                size: 13.0,
+                ..FontSpec::default()
+            },
+        )
+        .root;
+        let mut title_style = Style::default();
+        title_style.visual.color = cx.theme().text(TextToken::Primary);
+        cx.set_style(title, title_style);
+        let row = cx.create_child(content, NodeData::Div);
+        let mut row_style = Style::default();
+        row_style.layout.direction = zzzui::dom::FlexDirection::Row;
+        row_style.layout.align_items = AlignItems::Center;
+        row_style.layout.height = Length::px(34.0);
+        row_style.layout.padding = Edges::new(0.0, 8.0, 0.0, 8.0);
+        row_style.visual.background = if screen == Screen::Session {
+            cx.theme().bg(BgToken::ComponentActive)
+        } else {
+            cx.theme().bg(BgToken::ContainerHover)
+        };
+        row_style.visual.border_color = cx.theme().brand(Shade::Base);
+        row_style.layout.border = if screen == Screen::Session {
+            Edges::new(2.0, 0.0, 0.0, 0.0)
+        } else {
+            Edges::all(0.0)
+        };
+        row_style.visual.color = cx.theme().text(TextToken::Primary);
+        row_style.visual.cursor = zzzui::dom::Cursor::Pointer;
+        cx.set_style(row, row_style);
+        let name = if label.is_empty() {
+            match screen {
+                Screen::Idle => "本地终端（未连接）".to_owned(),
+                Screen::Connecting => "正在连接…".to_owned(),
+                Screen::Session => "当前会话".to_owned(),
+                Screen::Failed => "连接失败".to_owned(),
+            }
+        } else {
+            label
+        };
+        let text = zzzui::widget::Text::build(
+            cx,
+            row,
+            name,
+            FontSpec {
+                size: 12.0,
+                ..FontSpec::default()
+            },
+        );
+        let mut text_style = Style::default();
+        text_style.visual.inherit_color = true;
+        text_style.visual.pointer_events = PointerEvents::None;
+        cx.set_style(text.root, text_style);
+
+        let saved = self
+            .shared
+            .lock()
+            .map(|shared| shared.saved.clone())
+            .unwrap_or_default();
+        let saved_title = zzzui::widget::Text::build(
+            cx,
+            content,
+            "保存的连接（双击连接）",
+            FontSpec {
+                size: 12.0,
+                ..FontSpec::default()
+            },
+        )
+        .root;
+        let mut saved_title_style = Style::default();
+        saved_title_style.visual.color = cx.theme().text(TextToken::Secondary);
+        cx.set_style(saved_title, saved_title_style);
+
+        let mut saved_rows = Vec::new();
+        for (index, session) in saved.iter().enumerate() {
+            let row = cx.create_child(content, NodeData::Div);
+            let mut row_style = Style::default();
+            row_style.layout.direction = zzzui::dom::FlexDirection::Column;
+            row_style.layout.height = Length::px(36.0);
+            row_style.layout.padding = Edges::new(0.0, 8.0, 0.0, 8.0);
+            row_style.visual.background = cx.theme().bg(BgToken::ContainerHover);
+            row_style.visual.cursor = zzzui::dom::Cursor::Pointer;
+            cx.set_style(row, row_style);
+            let label = if session.name.is_empty() {
+                session.host.clone()
+            } else {
+                session.name.clone()
+            };
+            let detail = if session.kind == 0 {
+                "本地终端".to_owned()
+            } else {
+                format!("{}@{}:{}", session.user, session.host, session.port)
+            };
+            let name_node = zzzui::widget::Text::build(
+                cx,
+                row,
+                label,
+                FontSpec {
+                    size: 12.0,
+                    ..FontSpec::default()
+                },
+            )
+            .root;
+            let detail_node = zzzui::widget::Text::build(
+                cx,
+                row,
+                detail,
+                FontSpec {
+                    size: 10.0,
+                    ..FontSpec::default()
+                },
+            )
+            .root;
+            for node in [name_node, detail_node] {
+                let mut text_style = Style::default();
+                text_style.visual.pointer_events = PointerEvents::None;
+                text_style.visual.color = cx.theme().text(TextToken::Primary);
+                cx.set_style(node, text_style);
+            }
+            saved_rows.push((row, index));
+        }
+
+        let mut new_session = Button::build(cx, content, "+ 新建连接");
+        new_session.set_variant(cx, ButtonVariant::Outline);
+        let new_session = new_session.root;
+        let hint = zzzui::widget::Text::build(
+            cx,
+            content,
+            "工具栏：新建 / 断开 / 清屏 / 侧栏\n命令行：发送文本或触发宏",
+            FontSpec {
+                size: 11.0,
+                ..FontSpec::default()
+            },
+        )
+        .root;
+        let mut hint_style = Style::default();
+        hint_style.visual.color = cx.theme().text(TextToken::Secondary);
+        cx.set_style(hint, hint_style);
+
+        let sidebar = self.sidebar_ui.as_mut().expect("侧栏存在");
+        sidebar
+            .children
+            .extend([title, row, saved_title, new_session, hint]);
+        sidebar
+            .children
+            .extend(saved_rows.iter().map(|(node, _)| *node));
+        sidebar.saved_rows = saved_rows;
+        sidebar.new_session = new_session;
+        sidebar.session_row = Some(row);
+    }
+
+    fn build_terminal(&self, cx: &mut Ctx<'_>, parent: NodeId, ime: bool) -> TerminalSurface {
+        let root = cx.create_child(parent, NodeData::Div);
+        let mut style = Style::default();
+        style.layout.direction = zzzui::dom::FlexDirection::Column;
+        style.layout.flex_grow = 1.0;
+        cx.set_style(root, style);
+
+        let tab_bar = cx.create_child(root, NodeData::Div);
+        let mut tab_style = Style::default();
+        tab_style.layout.direction = zzzui::dom::FlexDirection::Row;
+        tab_style.layout.align_items = AlignItems::Center;
+        tab_style.layout.height = Length::px(TERM_TAB_HEIGHT);
+        tab_style.layout.padding = Edges::new(0.0, 6.0, 0.0, 6.0);
+        tab_style.layout.gap = Size::new(4.0, 0.0);
+        tab_style.visual.background = cx.theme().bg(BgToken::SecondaryContainer);
+        tab_style.visual.border_color = cx.theme().border(BorderToken::Level2);
+        tab_style.layout.border = Edges::new(0.0, 0.0, 1.0, 0.0);
+        cx.set_style(tab_bar, tab_style);
+
+        let sessions = self
+            .shared
+            .lock()
+            .map(|shared| {
+                shared
+                    .sessions
+                    .iter()
+                    .map(|session| {
+                        (
+                            session.id,
+                            session.title.clone(),
+                            Some(session.id) == shared.active,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut tabs = Vec::new();
+        for (index, (id, title, active)) in sessions.iter().enumerate() {
+            let tab = cx.create_child(tab_bar, NodeData::Div);
+            let mut item_style = Style::default();
+            item_style.layout.direction = zzzui::dom::FlexDirection::Row;
+            item_style.layout.align_items = AlignItems::Center;
+            item_style.layout.height = Length::px(TERM_TAB_HEIGHT - 4.0);
+            item_style.layout.padding = Edges::new(0.0, 10.0, 0.0, 10.0);
+            item_style.visual.background = if *active {
+                cx.theme().bg(BgToken::Component)
+            } else {
+                Color::TRANSPARENT
+            };
+            item_style.visual.border_color = cx.theme().brand(Shade::Base);
+            item_style.layout.border = if *active {
+                Edges::new(0.0, 0.0, 2.0, 0.0)
+            } else {
+                Edges::all(0.0)
+            };
+            item_style.visual.cursor = zzzui::dom::Cursor::Pointer;
+            cx.set_style(tab, item_style);
+            let label = if title.is_empty() {
+                format!("会话 {}", index + 1)
+            } else {
+                title.clone()
+            };
+            let label_node = zzzui::widget::Text::build(
+                cx,
+                tab,
+                label,
+                FontSpec {
+                    size: 12.0,
+                    ..FontSpec::default()
+                },
+            )
+            .root;
+            let mut label_style = Style::default();
+            label_style.visual.pointer_events = PointerEvents::None;
+            label_style.visual.color = cx.theme().text(if *active {
+                TextToken::Primary
+            } else {
+                TextToken::Secondary
+            });
+            cx.set_style(label_node, label_style);
+            tabs.push((tab, *id));
+        }
+        let tab_new = icon_only_button(cx, tab_bar, Icon::Plus, "新建连接").root;
+
+        let mut context_menu = MenuItem::build(cx, root, "", &["复制会话", "关闭会话"]);
+        let mut hidden = Style::default();
+        hidden.layout.width = Length::px(0.0);
+        hidden.layout.height = Length::px(0.0);
+        hidden.visual.pointer_events = PointerEvents::None;
+        context_menu.set_trigger_style(cx, hidden, None);
+
+        let placeholder = ImageData::new(1, 1, vec![0, 0, 0, 0]).expect("1×1 透明占位合法");
+        let image = cx.create_child(
+            root,
+            NodeData::Image {
+                data: placeholder,
+                fit: ImageFit::Fill,
+                quality: ImageQuality::Bilinear,
+            },
+        );
+        let mut image_style = Style::default();
+        image_style.layout.flex_grow = 1.0;
+        cx.set_style(image, image_style);
+
+        let capture = cx.create_child(
+            root,
             NodeData::TextInput {
                 initial: "".into(),
                 placeholder: "".into(),
@@ -311,23 +862,33 @@ impl Root {
                 ime,
             },
         );
-        let mut style = Style::default();
-        style.layout.width = Length::px(width);
-        style.layout.height = Length::px(height);
-        style.visual.background = Color::TRANSPARENT;
-        cx.set_style(node, style);
-        node
+        let mut capture_style = Style::default();
+        capture_style.layout.position = PositionType::Absolute;
+        capture_style.layout.inset = Edges::new(TERM_TAB_HEIGHT, 0.0, 0.0, 0.0);
+        capture_style.visual.background = Color::TRANSPARENT;
+        cx.set_style(capture, capture_style);
+
+        TerminalSurface {
+            root,
+            tabs,
+            tab_new,
+            context_menu,
+            context_target: None,
+            image,
+            capture,
+            last_size: Size::new(0.0, 0.0),
+            last_scale: -1.0,
+            last_cols: 0,
+            last_rows: 0,
+        }
     }
 
-    fn build_sftp_sidebar(&mut self, cx: &mut Ctx<'_>, parent: NodeId, height: f64) {
+    fn build_sftp_sidebar(&mut self, cx: &mut Ctx<'_>, parent: NodeId) {
         let col = cx.create_child(parent, NodeData::Div);
         let mut style = Style::default();
         style.layout.direction = zzzui::dom::FlexDirection::Column;
-        style.layout.width = Length::px(SIDEBAR_WIDTH);
-        style.layout.height = Length::px(height);
-        style.layout.padding = Edges::all(8.0);
+        style.layout.flex_grow = 1.0;
         style.layout.gap = Size::new(0.0, 6.0);
-        style.visual.background = theme_bg(cx);
         cx.set_style(col, style);
 
         zzzui::widget::Text::build(
@@ -460,17 +1021,31 @@ impl Root {
             self.tab,
             TabsTheme::Normal,
         );
+        let mut tabs_style = cx
+            .node(tabs.root)
+            .map(|node| node.style().clone())
+            .unwrap_or_default();
+        tabs_style.layout.width = Length::px(488.0);
+        cx.set_style(tabs.root, tabs_style);
+
         let body = cx.create_child(handle.root, NodeData::Div);
         let mut body_style = Style::default();
         body_style.layout.direction = zzzui::dom::FlexDirection::Column;
-        body_style.layout.align_items = AlignItems::Center;
-        body_style.layout.gap = Size::new(0.0, 8.0);
+        body_style.layout.width = Length::px(488.0);
+        body_style.layout.padding = Edges::new(12.0, 0.0, 4.0, 0.0);
+        body_style.layout.gap = Size::new(0.0, 10.0);
         cx.set_style(body, body_style);
-        let cancel = Button::build(cx, handle.root, "取消");
-        let connect = Button::build(cx, handle.root, "连接");
-        let actions = Row::build(cx, handle.root, 8.0).with_justify(cx, JustifyContent::Center);
-        cx.append(actions.root, cancel.root);
-        cx.append(actions.root, connect.root);
+
+        let actions = Row::build(cx, handle.root, 8.0).with_justify(cx, JustifyContent::End);
+        let mut actions_style = cx
+            .node(actions.root)
+            .map(|node| node.style().clone())
+            .unwrap_or_default();
+        actions_style.layout.width = Length::px(488.0);
+        cx.set_style(actions.root, actions_style);
+        let cancel = Button::build(cx, actions.root, "取消");
+        let save = Button::build(cx, actions.root, "保存连接");
+        let connect = Button::build(cx, actions.root, "连接");
         self.dialog = Some(DialogUi {
             handle,
             tabs,
@@ -479,6 +1054,7 @@ impl Root {
             fields: None,
             shell: None,
             cancel,
+            save,
             connect,
         });
         self.rebuild_dialog_body(cx);
@@ -498,6 +1074,8 @@ impl Root {
         let dialog = self.dialog.as_mut().expect("对话框存在");
         dialog.fields = None;
         dialog.shell = None;
+        let (name_row, name) = field_row(cx, body, "名称", &self.session_name, false);
+        dialog.body_children.push(name_row);
         if self.tab == 0 {
             let names: Vec<&str> = SHELLS.iter().map(|(name, _)| *name).collect();
             let mut menu =
@@ -515,6 +1093,14 @@ impl Root {
             menu.set_trigger_style(cx, trigger, Some(hover));
             dialog.body_children.push(menu.root);
             dialog.shell = Some(menu);
+            dialog.fields = Some(DialogFields {
+                name,
+                host: NodeId::default(),
+                port: NodeId::default(),
+                user: NodeId::default(),
+                password: NodeId::default(),
+                identity: NodeId::default(),
+            });
         } else {
             let (host_row, host) = field_row(cx, body, "主机", &self.host, false);
             let (port_row, port) = field_row(cx, body, "端口", &self.port, false);
@@ -525,6 +1111,7 @@ impl Root {
                 .body_children
                 .extend([host_row, port_row, user_row, password_row, identity_row]);
             dialog.fields = Some(DialogFields {
+                name,
                 host,
                 port,
                 user,
@@ -557,6 +1144,7 @@ impl Root {
     }
 
     fn close_dialog(&mut self, cx: &mut Ctx<'_>) {
+        self.set_dialog(false);
         if let Some(dialog) = self.dialog.take() {
             cx.close_overlay(dialog.handle);
         }
@@ -613,13 +1201,15 @@ impl Root {
         else {
             return false;
         };
-        let (screen, input) = {
+        let input = {
             let shared = self.shared.lock().expect("shared lock");
-            (shared.screen, Arc::clone(&shared.input))
+            shared
+                .active_session()
+                .map(|session| Arc::clone(&session.input))
         };
-        if screen != Screen::Session {
+        let Some(input) = input else {
             return false;
-        }
+        };
         let bytes = keys::encode(name, text.as_deref(), *ctrl, *shift, *alt);
         if !bytes.is_empty()
             && let Ok(slot) = input.lock()
@@ -629,6 +1219,30 @@ impl Root {
         }
         true
     }
+}
+
+fn toolbar_separator(cx: &mut Ctx<'_>, parent: NodeId) -> NodeId {
+    let separator = cx.create_child(parent, NodeData::Div);
+    let mut style = Style::default();
+    style.layout.width = Length::px(1.0);
+    style.layout.height = Length::px(18.0);
+    style.layout.margin = Edges::new(4.0, 0.0, 4.0, 0.0);
+    style.visual.background = cx.theme().border(BorderToken::Level2);
+    cx.set_style(separator, style);
+    separator
+}
+
+fn icon_only_button(cx: &mut Ctx<'_>, parent: NodeId, icon: Icon, tooltip: &str) -> Button {
+    let mut button = Button::build(cx, parent, "");
+    button.set_variant(cx, ButtonVariant::Icon);
+    let glyph = cx.create_child(button.root, NodeData::Icon { icon, size: 16.0 });
+    let mut glyph_style = Style::default();
+    glyph_style.visual.inherit_color = true;
+    glyph_style.visual.pointer_events = PointerEvents::None;
+    cx.set_style(glyph, glyph_style);
+    cx.insert_before(button.root, glyph, Some(button.label));
+    cx.set_tooltip(button.root, Some(Arc::from(tooltip)));
+    button
 }
 
 impl Widget for Root {
@@ -643,6 +1257,7 @@ impl Widget for Root {
         self.root = root;
 
         self.menu_bar = Some(MenuBar::build(cx, root, MENUBAR_HEIGHT, MENUS));
+        self.toolbar = Some(self.build_toolbar(cx, root));
 
         self.body = cx.create_child(root, NodeData::Div);
         let mut body_style = Style::default();
@@ -650,11 +1265,13 @@ impl Widget for Root {
         body_style.layout.flex_grow = 1.0;
         cx.set_style(self.body, body_style);
 
+        self.command_ui = Some(self.build_command_bar(cx, root));
+
         let status_bar = cx.create_child(root, NodeData::Div);
         let mut status_style = Style::default();
         status_style.layout.height = Length::px(STATUS_HEIGHT);
         status_style.layout.padding = Edges::new(5.0, 8.0, 0.0, 8.0);
-        status_style.visual.background = Color::rgb(0x28, 0x28, 0x28);
+        status_style.visual.background = cx.theme().bg(BgToken::SecondaryContainer);
         cx.set_style(status_bar, status_style);
         self.status = zzzui::widget::Text::build(
             cx,
@@ -667,7 +1284,7 @@ impl Widget for Root {
         )
         .root;
         let mut status_text_style = Style::default();
-        status_text_style.visual.color = Color::rgb(0xd0, 0xd0, 0xd0);
+        status_text_style.visual.color = cx.theme().text(TextToken::Primary);
         cx.set_style(self.status, status_text_style);
 
         self.rebuild_body(cx);
@@ -676,8 +1293,42 @@ impl Widget for Root {
     }
 
     fn on_event(&mut self, event: &UiEvent, cx: &mut Ctx<'_>) -> EventFlow {
+        if let UiEventKind::PointerDown {
+            button: PointerButton::Primary,
+            ..
+        } = &event.kind
+        {
+            let now = Instant::now();
+            let double = self.last_click.is_some_and(|(node, at)| {
+                node == event.target && now.duration_since(at).as_millis() < 400
+            });
+            self.last_click = Some((event.target, now));
+            if double {
+                let index = self.sidebar_ui.as_ref().and_then(|sidebar| {
+                    sidebar
+                        .saved_rows
+                        .iter()
+                        .find(|(node, _)| *node == event.target)
+                        .map(|(_, index)| *index)
+                });
+                if let Some(index) = index {
+                    self.connect_saved(index);
+                    return EventFlow::Handled;
+                }
+            }
+        }
         if let Some(bar) = &mut self.menu_bar
             && bar.on_event(event, cx) == EventFlow::Handled
+        {
+            return EventFlow::Handled;
+        }
+        if let Some(surface) = &mut self.terminal_surface
+            && surface.context_menu.on_event(event, cx) == EventFlow::Handled
+        {
+            return EventFlow::Handled;
+        }
+        if let Some(sidebar) = &mut self.sidebar_ui
+            && sidebar.tabs.on_event(event, cx) == EventFlow::Handled
         {
             return EventFlow::Handled;
         }
@@ -721,6 +1372,12 @@ impl Widget for Root {
         if let Some(bar) = &mut self.menu_bar {
             bar.sync(cx);
         }
+        if let Some(sidebar) = &mut self.sidebar_ui {
+            sidebar.tabs.sync(cx);
+        }
+        if let Some(surface) = &mut self.terminal_surface {
+            surface.context_menu.sync(cx);
+        }
         if let Some(dialog) = &mut self.dialog {
             dialog.tabs.sync(cx);
             if let Some(shell) = &mut dialog.shell {
@@ -730,6 +1387,191 @@ impl Widget for Root {
     }
 
     fn on_command(&mut self, command: &RawCommand, cx: &mut Ctx<'_>) -> bool {
+        if let RawCommand::Timer { tag, .. } = command
+            && *tag == TIMER_RELAYOUT
+        {
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.term_dirty = true;
+            }
+            return true;
+        }
+        if let RawCommand::Timer { tag, .. } = command
+            && *tag == TIMER_BLINK
+        {
+            let in_session = self
+                .shared
+                .lock()
+                .map(|shared| shared.screen == Screen::Session)
+                .unwrap_or(false);
+            if in_session {
+                self.cursor_visible = !self.cursor_visible;
+                if let Some(terminal) = self.active_terminal()
+                    && let Ok(mut terminal) = terminal.lock()
+                {
+                    terminal.set_cursor_visible(self.cursor_visible);
+                }
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.term_dirty = true;
+                }
+                cx.wake_in(BLINK_SECONDS, TIMER_BLINK);
+            }
+            return true;
+        }
+
+        // 右键菜单由终端标签触发：先让菜单自己认领。
+        let mut menu_action = None;
+        let mut menu_target = None;
+        if let Some(surface) = self.terminal_surface.as_mut()
+            && surface.context_menu.is_open()
+        {
+            menu_target = surface.context_target;
+            menu_action = Some(surface.context_menu.on_command(command, cx));
+        }
+        if let Some(action) = menu_action
+            && !matches!(action, MenuItemAction::Ignored)
+        {
+            if let MenuItemAction::Selected(index) = action
+                && let Some(id) = menu_target
+            {
+                if index == 0 {
+                    let _ = self.actions.send(UiAction::Duplicate(id));
+                } else {
+                    let _ = self.actions.send(UiAction::Disconnect(id));
+                }
+            }
+            return true;
+        }
+
+        if let RawCommand::ContextClick { key, x, y, .. } = command
+            && let Some(surface) = self.terminal_surface.as_mut()
+            && let Some((_, id)) = surface.tabs.iter().find(|(node, _)| node == key)
+        {
+            let id = *id;
+            surface.context_target = Some(id);
+            surface.context_menu.open_at(cx, *x, *y);
+            return true;
+        }
+
+        if let RawCommand::Click { key: Some(key), .. } = command {
+            let tab_click = self
+                .terminal_surface
+                .as_ref()
+                .and_then(|surface| surface.tabs.iter().find(|(node, _)| node == key))
+                .map(|(_, id)| *id);
+            if let Some(id) = tab_click {
+                let _ = self.actions.send(UiAction::Select(id));
+                return true;
+            }
+            let toolbar = self.toolbar.as_ref().map(|bar| {
+                (
+                    bar.new_conn.root,
+                    bar.disconnect.root,
+                    bar.clear.root,
+                    bar.sidebar.root,
+                    bar.sftp.root,
+                )
+            });
+            if let Some((new_conn, disconnect, clear, sidebar, sftp)) = toolbar {
+                if *key == new_conn {
+                    self.set_dialog(true);
+                    return true;
+                }
+                if *key == disconnect {
+                    if let Some(id) = self.active_id() {
+                        let _ = self.actions.send(UiAction::Disconnect(id));
+                    }
+                    return true;
+                }
+                if *key == clear {
+                    if let Some(id) = self.active_id() {
+                        let _ = self.actions.send(UiAction::Clear(id));
+                    }
+                    return true;
+                }
+                if *key == sidebar {
+                    if let Ok(mut shared) = self.shared.lock() {
+                        shared.sidebar_open = !shared.sidebar_open;
+                    }
+                    return true;
+                }
+                if *key == sftp {
+                    self.toggle_sftp();
+                    return true;
+                }
+            }
+
+            let tab_hit = self
+                .sidebar_ui
+                .as_ref()
+                .and_then(|sidebar| sidebar.tabs.index_of(*key));
+            if let Some(index) = tab_hit {
+                if let Some(sidebar) = self.sidebar_ui.as_mut() {
+                    sidebar.tabs.select(cx, index);
+                }
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.sidebar_tab = index;
+                }
+                return true;
+            }
+            let new_session = self.sidebar_ui.as_ref().map(|sidebar| sidebar.new_session);
+            if new_session == Some(*key) {
+                self.set_dialog(true);
+                return true;
+            }
+
+            let command_ids = self
+                .command_ui
+                .as_ref()
+                .map(|bar| (bar.field.root, bar.send, bar.macros.clone()));
+            if let Some((_, send, macros)) = command_ids {
+                if *key == send {
+                    let text = self.command.clone();
+                    self.send_text(&text, true);
+                    self.command.clear();
+                    if let Some(bar) = self.command_ui.as_ref() {
+                        cx.set_text(bar.field.root, "");
+                    }
+                    return true;
+                }
+                if let Some(index) = macros.iter().position(|node| *node == *key) {
+                    let macro_text = ["clear", "date", "help"][index.min(2)];
+                    self.send_text(macro_text, true);
+                    return true;
+                }
+            }
+        }
+
+        if let RawCommand::Click { key: Some(key), .. } = command
+            && self
+                .terminal_surface
+                .as_ref()
+                .is_some_and(|surface| surface.tab_new == *key)
+        {
+            self.set_dialog(true);
+            return true;
+        }
+
+        let dialog_buttons = self
+            .dialog
+            .as_ref()
+            .map(|dialog| (dialog.cancel.root, dialog.save.root, dialog.connect.root));
+        if let (Some((cancel, save, connect)), RawCommand::Click { key: Some(key), .. }) =
+            (dialog_buttons, command)
+        {
+            if *key == cancel {
+                self.close_dialog(cx);
+                return true;
+            }
+            if *key == save {
+                self.save_current_session();
+                return true;
+            }
+            if *key == connect {
+                self.connect();
+                return true;
+            }
+        }
+
         // 菜单栏：开合互斥与语义认领都由 MenuBar 统一处理。
         if let Some(bar) = &mut self.menu_bar {
             match bar.on_command(command, cx) {
@@ -772,6 +1614,15 @@ impl Widget for Root {
                 .sftp
                 .as_ref()
                 .map(|sftp| (sftp.path.root, sftp.local.root));
+            let command_field = self.command_ui.as_ref().map(|bar| bar.field.root);
+            if dialog_fields.is_some_and(|fields| fields.name == *key) {
+                self.session_name = text;
+                return true;
+            }
+            if command_field == Some(*key) {
+                self.command = text;
+                return true;
+            }
             let matched = match (dialog_fields, sftp_refs) {
                 (Some(fields), _) if *key == fields.host => {
                     self.host = text;
@@ -814,7 +1665,12 @@ impl Widget for Root {
             return true;
         }
         if let RawCommand::Wheel { delta, .. } = command {
-            let _ = self.actions.send(UiAction::Scroll(*delta));
+            if let Some(id) = self.active_id() {
+                let _ = self.actions.send(UiAction::Scroll {
+                    session: id,
+                    delta: *delta,
+                });
+            }
             return true;
         }
 
@@ -910,40 +1766,74 @@ impl Widget for Root {
     }
 
     fn tick(&mut self, _dt: f64, cx: &mut Ctx<'_>) {
-        let (screen, sftp_open, ime, width, height, status, dialog_open) = {
-            let shared = self.shared.lock().expect("shared lock");
+        let (
+            screen,
+            sftp_open,
+            sidebar_open,
+            sidebar_tab,
+            saved_rev,
+            sessions_rev,
+            ime,
+            width,
+            height,
+            status,
+            label,
+            dialog_open,
+            scale,
+            mut dirty,
+        ) = {
+            let mut shared = self.shared.lock().expect("shared lock");
             (
                 shared.screen,
                 shared.sftp.open,
+                shared.sidebar_open,
+                shared.sidebar_tab,
+                shared.saved_rev,
+                shared.sessions_rev,
                 shared.ime,
                 shared.width.max(1.0),
                 shared.height.max(1.0),
                 shared.status.clone(),
+                shared.label.clone(),
                 shared.dialog_open,
+                shared.scale.max(0.01),
+                std::mem::take(&mut shared.term_dirty),
             )
         };
         if screen != self.last_screen
             || sftp_open != self.last_sftp_open
+            || sidebar_open != self.last_sidebar_open
+            || sidebar_tab != self.last_sidebar_tab
+            || saved_rev != self.last_saved_rev
+            || sessions_rev != self.last_sessions_rev
             || width != self.last_width
             || height != self.last_height
         {
             self.rebuild_body(cx);
+            dirty = true;
         }
         if status != self.last_status {
             self.last_status = status.clone();
             cx.set_text(self.status, status);
         }
-        if ime != self.last_ime
-            && let Some(terminal) = self.terminal
-        {
+        if let Some(toolbar) = &mut self.toolbar {
+            toolbar.sidebar.set_active(cx, sidebar_open);
+            toolbar.sftp.set_active(cx, sftp_open);
+            let connected = screen == Screen::Session;
+            toolbar.disconnect.set_disabled(cx, !connected);
+            toolbar.clear.set_disabled(cx, !connected);
+        }
+        self.last_tab_label = label.clone();
+        if ime != self.last_ime {
             self.last_ime = ime;
-            let Some(mut data) = cx.node(terminal).map(|node| node.data().clone()) else {
-                return;
-            };
-            if let NodeData::TextInput { ime: slot, .. } = &mut data {
-                *slot = ime;
+            if let Some(surface) = self.terminal_surface.as_ref()
+                && let Some(mut data) = cx.node(surface.capture).map(|node| node.data().clone())
+            {
+                if let NodeData::TextInput { ime: slot, .. } = &mut data {
+                    *slot = ime;
+                }
+                cx.set_data(surface.capture, data);
             }
-            cx.set_data(terminal, data);
         }
         if dialog_open && self.dialog.is_none() {
             self.open_dialog(cx);
@@ -953,6 +1843,92 @@ impl Widget for Root {
         if self.sftp.is_some() {
             self.refresh_sftp_rows(cx);
         }
+
+        if screen != Screen::Session {
+            return;
+        }
+        let Some(terminal) = self.active_terminal() else {
+            return;
+        };
+        let Some(surface) = self.terminal_surface.as_mut() else {
+            return;
+        };
+        let size = cx
+            .node(surface.image)
+            .map(|node| node.layout().size)
+            .unwrap_or_else(|| Size::new(0.0, 0.0));
+        if size.width < 1.0 || size.height < 1.0 {
+            // `tick` 先于布局：首帧 / 刚重建时还没有可用矩形，补一帧再画。
+            cx.wake_in(0.0, TIMER_RELAYOUT);
+            return;
+        }
+        let size_changed = size != surface.last_size || scale != surface.last_scale;
+        if !dirty && !size_changed {
+            return;
+        }
+        let px_width = (size.width * scale).round().max(1.0) as u32;
+        let px_height = (size.height * scale).round().max(1.0) as u32;
+        let (cols, rows) = terminal
+            .lock()
+            .map(|terminal| {
+                let cell = terminal.cell_width().max(1.0);
+                let cols = ((size.width.max(1.0) - 8.0) / cell)
+                    .floor()
+                    .clamp(20.0, 400.0) as usize;
+                let rows = (size.height / term::CELL_HEIGHT).floor().clamp(6.0, 200.0) as usize;
+                (cols, rows)
+            })
+            .unwrap_or((80, 24));
+
+        if cols != surface.last_cols || rows != surface.last_rows {
+            if let Ok(mut terminal) = terminal.lock() {
+                terminal.resize(cols, rows);
+            }
+            surface.last_cols = cols;
+            surface.last_rows = rows;
+            if let Ok(shared) = self.shared.lock()
+                && let Some(session) = shared.active_session()
+                && let Ok(slot) = session.input.lock()
+                && let Some(sender) = slot.as_ref()
+            {
+                let _ = sender.send(crate::app::UiEvent::Resize {
+                    cols: cols as u32,
+                    rows: rows as u32,
+                    px_width,
+                    px_height,
+                });
+            }
+        }
+
+        let trace = std::env::var_os("LIETERM_TRACE").is_some();
+        let started = Instant::now();
+        if let Ok(mut terminal) = terminal.lock() {
+            terminal.render(px_width, px_height, scale, 0.0, 0.0);
+            if trace {
+                eprintln!(
+                    "[lieterm] image={}x{} received={} screen_lines={} cols={} rows={} render={:.2}ms",
+                    px_width,
+                    px_height,
+                    terminal.received(),
+                    terminal.screen_lines(),
+                    cols,
+                    rows,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            if let Some(image) = terminal.image() {
+                cx.set_data(
+                    surface.image,
+                    NodeData::Image {
+                        data: image,
+                        fit: ImageFit::Fill,
+                        quality: ImageQuality::Bilinear,
+                    },
+                );
+            }
+        }
+        surface.last_size = size;
+        surface.last_scale = scale;
     }
 }
 
@@ -968,7 +1944,7 @@ impl DialogUi {
 fn panel_style(cx: &Ctx<'_>, modal: bool) -> Style {
     let mut style = Style::default();
     style.layout.direction = zzzui::dom::FlexDirection::Column;
-    style.layout.align_items = AlignItems::Center;
+    style.layout.align_items = AlignItems::Start;
     style.layout.width = Length::px(520.0);
     style.layout.padding = Edges::all(16.0);
     style.layout.gap = Size::new(0.0, 12.0);
@@ -988,14 +1964,18 @@ fn field_row(
     value: &str,
     secure: bool,
 ) -> (NodeId, NodeId) {
-    let row = Row::build(cx, parent, 8.0).with_justify(cx, JustifyContent::Center);
-    zzzui::widget::Text::build(cx, row.root, label, FontSpec::default());
+    let row = Row::build(cx, parent, 8.0);
+    let label_node = zzzui::widget::Text::build(cx, row.root, label, FontSpec::default()).root;
+    let mut label_style = Style::default();
+    label_style.layout.width = Length::px(64.0);
+    label_style.visual.text_align = TextAlign::Center;
+    cx.set_style(label_node, label_style);
     // 用控件构造而不是裸 NodeData::TextInput：控件带高度/内边距/边框/焦点环，
     // 裸节点只设宽度时高度是 Auto，画面上等于没有输入框。
     let mut field = TextField::build(cx, row.root, "");
     field.set_value(cx, value);
     field.set_secure(cx, secure);
-    field.set_width(cx, 300.0);
+    field.set_width(cx, 380.0);
     (row.root, field.root)
 }
 

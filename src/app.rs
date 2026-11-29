@@ -2,10 +2,11 @@
 //!
 //! 启动即打开一个模态对话框：两个选项卡（本地终端 / SSH），本地终端用下拉选择 shell。
 //! 菜单栏的「文件 / 会话 / 帮助」下拉与 shell 下拉都走 zzzui 的 `MenuItem` 浮层；
-//! 终端像素走 `Runtime::set_background_image`，状态栏是普通 Widget 声明。
+//! 终端像素是 Widget 树内的 `NodeData::Image`，不再是整窗底图。
 
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
-use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zzzui::platform::{AppHandler, WindowContext, WindowId, WindowOpener};
@@ -15,14 +16,9 @@ use crate::{
     sftp::SftpAction,
     ssh,
     ssh::{AuthOptions, ConnectOptions},
-    term::{self, STATUS_HEIGHT, Terminal},
+    term::{self, Terminal},
     ui::Root,
 };
-
-/// 菜单栏高度（逻辑像素）。
-const MENUBAR_HEIGHT: f64 = 28.0;
-/// SFTP 侧边栏宽度（供终端画面计算捕获区域）。
-const SIDEBAR_WIDTH: f64 = 280.0;
 
 /// 本地 shell 选项：(显示名, 命令)。
 pub const SHELLS: &[(&str, &str)] = &[
@@ -31,6 +27,8 @@ pub const SHELLS: &[(&str, &str)] = &[
     ("Git Bash", r"C:\Program Files\Git\bin\bash.exe"),
     ("命令提示符", "cmd.exe"),
 ];
+
+pub type SessionId = u64;
 
 pub enum UiEvent {
     Input(Vec<u8>),
@@ -42,6 +40,33 @@ pub enum UiEvent {
     },
 }
 
+/// 后台事件带上会话 id，避免后台数据写进当前活动标签。
+#[derive(Clone, Debug)]
+pub struct SessionEvent {
+    pub session: SessionId,
+    pub event: SshEvent,
+}
+
+/// 一个标签页持有的连接配方：复制会话时按它重新建连。
+#[derive(Clone, Debug)]
+pub enum SessionKind {
+    Local { shell: String },
+    Ssh { options: Box<ConnectOptions> },
+}
+
+/// 一个终端标签的完整状态；`Shared::sessions` 是唯一真源。
+#[derive(Clone)]
+pub struct Session {
+    pub id: SessionId,
+    pub title: String,
+    pub kind: SessionKind,
+    pub terminal: Arc<Mutex<Terminal>>,
+    pub input: InputSlot,
+    pub screen: Screen,
+    pub dirty: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum SshEvent {
     Connected(String),
     Data(Vec<u8>),
@@ -63,21 +88,28 @@ pub enum SshEvent {
 }
 
 pub enum UiAction {
-    Connect {
-        options: ConnectOptions,
-        input: UnboundedReceiver<UiEvent>,
-    },
-    /// 启动本地 shell（pwsh / cmd / bash），不经过 SSH。
-    ConnectLocal {
+    /// 新建本地终端标签（由应用层分配 session id）。
+    OpenLocal {
         shell: String,
     },
+    /// 新建 SSH 标签（由应用层分配 session id）。
+    OpenSsh {
+        options: ConnectOptions,
+    },
     /// 清屏（菜单「会话 > 清屏」）。
-    Clear,
-    /// 断开当前会话并重新打开连接对话框。
-    Disconnect,
+    Clear(SessionId),
+    /// 断开指定会话（关闭标签）。
+    Disconnect(SessionId),
+    /// 切换活动标签。
+    Select(SessionId),
+    /// 复制 SSH 会话配置并新建标签。
+    Duplicate(SessionId),
     /// 关闭窗口。
     Quit,
-    Scroll(f64),
+    Scroll {
+        session: SessionId,
+        delta: f64,
+    },
     /// 打开 SFTP 侧边栏（独立 SSH 连接）。
     SftpOpen {
         options: AuthOptions,
@@ -119,6 +151,98 @@ pub enum Screen {
 
 type InputSlot = Arc<Mutex<Option<UnboundedSender<UiEvent>>>>;
 
+/// 侧栏里可双击快速连接的一条保存记录（不保存密码）。
+#[derive(Clone, Debug, Default)]
+pub struct SavedSession {
+    pub name: String,
+    pub kind: u8,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub identity: String,
+}
+
+fn sessions_path() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".lieterm").join("sessions.tsv")
+}
+
+fn escape_field(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
+fn unescape_field(value: &str) -> String {
+    let mut out = String::new();
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('n') => out.push('\n'),
+            Some('\\') => out.push('\\'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+pub fn load_saved_sessions() -> Vec<SavedSession> {
+    let Ok(text) = fs::read_to_string(sessions_path()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() < 6 {
+                return None;
+            }
+            Some(SavedSession {
+                name: unescape_field(fields[0]),
+                kind: fields[1].parse().unwrap_or(1),
+                host: unescape_field(fields[2]),
+                port: fields[3].parse().unwrap_or(22),
+                user: unescape_field(fields[4]),
+                identity: unescape_field(fields[5]),
+            })
+        })
+        .collect()
+}
+
+pub fn save_saved_sessions(sessions: &[SavedSession]) -> std::io::Result<()> {
+    let path = sessions_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut text = String::new();
+    for session in sessions {
+        text.push_str(&escape_field(&session.name));
+        text.push('\t');
+        text.push_str(&session.kind.to_string());
+        text.push('\t');
+        text.push_str(&escape_field(&session.host));
+        text.push('\t');
+        text.push_str(&session.port.to_string());
+        text.push('\t');
+        text.push_str(&escape_field(&session.user));
+        text.push('\t');
+        text.push_str(&escape_field(&session.identity));
+        text.push('\n');
+    }
+    fs::write(path, text)
+}
+
 pub struct Shared {
     pub screen: Screen,
     pub width: f64,
@@ -127,6 +251,18 @@ pub struct Shared {
     pub label: String,
     /// 状态栏最终显示文本。
     pub status: String,
+    /// 逻辑像素到设备像素的比例；终端光栅化在 Widget 内按节点矩形使用它。
+    pub scale: f64,
+    /// 终端画面是否需要重画；由写入终端的一方置位，Widget 在 `tick` 里消费。
+    pub term_dirty: bool,
+    /// 左侧栏是否展开（工具栏按钮切换；收起时为 0 宽）。
+    pub sidebar_open: bool,
+    /// 左侧栏当前页：0=会话管理，1=SFTP 传输。
+    pub sidebar_tab: usize,
+    /// 侧栏里可双击连接的保存记录。
+    pub saved: Vec<SavedSession>,
+    /// 保存记录变化计数；Widget 靠它决定何时重建会话页。
+    pub saved_rev: u64,
     /// 是否允许系统 IME（默认关闭：终端里输入 ASCII 命令时不该被拼音组合）。
     pub ime: bool,
     /// 连接对话框是否打开（启动时为 true；连接建立后关闭）。
@@ -134,6 +270,23 @@ pub struct Shared {
     /// SFTP 侧边栏状态。
     pub sftp: SftpState,
     pub input: InputSlot,
+    /// 全部终端标签；会话状态唯一真源。
+    pub sessions: Vec<Session>,
+    /// 当前活动标签。
+    pub active: Option<SessionId>,
+    /// 下一个会话 id（单调递增，关闭后不复用）。
+    pub next_session_id: SessionId,
+    /// 会话列表 / 活动项变化计数，Widget 据此重建标签条。
+    pub sessions_rev: u64,
+}
+
+impl Shared {
+    #[must_use]
+    pub fn active_session(&self) -> Option<&Session> {
+        self.sessions
+            .iter()
+            .find(|session| Some(session.id) == self.active)
+    }
 }
 
 impl Default for Shared {
@@ -144,10 +297,20 @@ impl Default for Shared {
             height: 600.0,
             label: String::new(),
             status: String::new(),
+            scale: 1.0,
+            term_dirty: false,
+            sidebar_open: true,
+            sidebar_tab: 0,
+            saved: Vec::new(),
+            saved_rev: 0,
             ime: false,
             dialog_open: true,
             sftp: SftpState::default(),
             input: Arc::new(Mutex::new(None)),
+            sessions: Vec::new(),
+            active: None,
+            next_session_id: 1,
+            sessions_rev: 0,
         }
     }
 }
@@ -155,20 +318,38 @@ impl Default for Shared {
 /// 后台任务用它把数据到达事件送到 UI 线程，并请求一次重画。
 #[derive(Clone)]
 pub struct Bridge {
-    events: UnboundedSender<SshEvent>,
+    events: UnboundedSender<SessionEvent>,
     redraw: Arc<Mutex<Option<(WindowOpener, WindowId)>>>,
+    session: SessionId,
 }
 
 impl Bridge {
     pub fn new(
-        events: UnboundedSender<SshEvent>,
+        events: UnboundedSender<SessionEvent>,
         redraw: Arc<Mutex<Option<(WindowOpener, WindowId)>>>,
     ) -> Self {
-        Self { events, redraw }
+        Self {
+            events,
+            redraw,
+            session: 0,
+        }
+    }
+
+    /// 派生一个绑定到指定会话的 Bridge（SFTP 等全局任务仍使用 session 0）。
+    #[must_use]
+    pub fn for_session(&self, session: SessionId) -> Self {
+        Self {
+            events: self.events.clone(),
+            redraw: Arc::clone(&self.redraw),
+            session,
+        }
     }
 
     pub fn notify(&self, event: SshEvent) {
-        let _ = self.events.send(event);
+        let _ = self.events.send(SessionEvent {
+            session: self.session,
+            event,
+        });
         if let Ok(slot) = self.redraw.lock()
             && let Some((opener, id)) = slot.as_ref()
         {
@@ -177,10 +358,11 @@ impl Bridge {
     }
     /// 测试用：只收事件、不需要窗口的 Bridge（内存 SSH 服务器集成测试）。
     #[cfg(test)]
-    pub(crate) fn from_events(events: UnboundedSender<SshEvent>) -> Self {
+    pub(crate) fn from_events(events: UnboundedSender<SessionEvent>) -> Self {
         Self {
             events,
             redraw: Arc::new(Mutex::new(None)),
+            session: 0,
         }
     }
 }
@@ -189,19 +371,18 @@ pub struct LietermApp {
     shared: Arc<Mutex<Shared>>,
     actions_tx: std_mpsc::Sender<UiAction>,
     actions_rx: std_mpsc::Receiver<UiAction>,
-    events_rx: UnboundedReceiver<SshEvent>,
+    events_rx: UnboundedReceiver<SessionEvent>,
     /// 当前 SFTP 任务的请求通道（`None` 表示未打开）。
     sftp_actions: Option<UnboundedSender<SftpAction>>,
     bridge: Bridge,
-    terminal: Terminal,
+    /// 新建标签复用的字体配置。
+    family: String,
+    cell_width: f64,
     runtime: tokio::runtime::Handle,
     redraw: Arc<Mutex<Option<(WindowOpener, WindowId)>>>,
-    last_viewport: (f64, f64),
     focus_pending: bool,
     /// 远程标题同步（只在变化时调 `set_title`）。
     last_title: String,
-    cursor_visible: bool,
-    next_blink: Instant,
     /// `LIETERM_LOCAL` 指定的本地 shell：首帧自动进入会话（试验 / 演示用）。
     pending_local: Option<String>,
 }
@@ -212,9 +393,12 @@ impl LietermApp {
         runtime: tokio::runtime::Handle,
         pending_local: Option<String>,
     ) -> Self {
+        let family = terminal.family().to_owned();
+        let cell_width = terminal.cell_width();
         let shared = Arc::new(Mutex::new(Shared {
             width: 800.0,
             height: 600.0,
+            saved: load_saved_sessions(),
             // 终端默认关 IME：`LIETERM_IME=1` 时才允许拼音输入。
             ime: std::env::var_os("LIETERM_IME").is_some(),
             ..Shared::default()
@@ -230,91 +414,287 @@ impl LietermApp {
             events_rx,
             sftp_actions: None,
             bridge,
-            terminal,
+            family,
+            cell_width,
             runtime,
             redraw,
-            last_viewport: (0.0, 0.0),
             focus_pending: false,
             last_title: String::new(),
-            cursor_visible: true,
-            next_blink: Instant::now() + Duration::from_millis(530),
             pending_local,
         }
     }
 
-    fn label(&mut self, text: impl Into<String>) {
+    fn mark_term_dirty(&self, session: SessionId) {
         if let Ok(mut shared) = self.shared.lock() {
-            shared.label = text.into();
+            if let Some(target) = shared.sessions.iter_mut().find(|item| item.id == session) {
+                target.dirty = true;
+            }
+            if shared.active == Some(session) {
+                shared.term_dirty = true;
+            }
+        }
+    }
+
+    fn new_session(&mut self, kind: SessionKind, title: String) -> SessionId {
+        let (id, terminal) = {
+            let Ok(mut shared) = self.shared.lock() else {
+                return 0;
+            };
+            let id = shared.next_session_id;
+            shared.next_session_id += 1;
+            (
+                id,
+                Arc::new(Mutex::new(Terminal::new(
+                    80,
+                    24,
+                    self.family.clone(),
+                    self.cell_width,
+                ))),
+            )
+        };
+        let input: InputSlot = Arc::new(Mutex::new(None));
+        let session = Session {
+            id,
+            title: title.clone(),
+            kind,
+            terminal,
+            input: Arc::clone(&input),
+            screen: Screen::Connecting,
+            dirty: true,
+        };
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.sessions.push(session);
+            shared.active = Some(id);
+            shared.screen = Screen::Connecting;
+            shared.label = title;
+            shared.input = input;
+            shared.dialog_open = false;
+            shared.term_dirty = true;
+            shared.sessions_rev += 1;
+        }
+        id
+    }
+
+    fn select_session(&mut self, id: SessionId) {
+        if let Ok(mut shared) = self.shared.lock() {
+            let Some(index) = shared.sessions.iter().position(|item| item.id == id) else {
+                return;
+            };
+            if shared.active == Some(id) {
+                return;
+            }
+            let (screen, label, input) = {
+                let session = &shared.sessions[index];
+                (
+                    session.screen,
+                    session.title.clone(),
+                    Arc::clone(&session.input),
+                )
+            };
+            shared.active = Some(id);
+            shared.screen = screen;
+            shared.label = label;
+            shared.input = input;
+            shared.term_dirty = true;
+            shared.sessions_rev += 1;
+        }
+        self.focus_pending = true;
+    }
+
+    fn close_session(&mut self, id: SessionId) {
+        let mut should_close_sftp = false;
+        if let Ok(mut shared) = self.shared.lock() {
+            let Some(index) = shared.sessions.iter().position(|item| item.id == id) else {
+                return;
+            };
+            shared.sessions.remove(index);
+            if shared.active == Some(id) {
+                let next = shared
+                    .sessions
+                    .get(index)
+                    .or_else(|| index.checked_sub(1).and_then(|i| shared.sessions.get(i)))
+                    .map(|session| {
+                        (
+                            session.id,
+                            session.screen,
+                            session.title.clone(),
+                            Arc::clone(&session.input),
+                        )
+                    });
+                if let Some((id, screen, label, input)) = next {
+                    shared.active = Some(id);
+                    shared.screen = screen;
+                    shared.label = label;
+                    shared.input = input;
+                    shared.term_dirty = true;
+                } else {
+                    shared.active = None;
+                    shared.screen = Screen::Idle;
+                    shared.label = String::new();
+                    shared.input = Arc::new(Mutex::new(None));
+                    shared.dialog_open = true;
+                    shared.sftp = SftpState::default();
+                    should_close_sftp = true;
+                }
+            }
+            shared.sessions_rev += 1;
+        }
+        if should_close_sftp && let Some(actions) = self.sftp_actions.take() {
+            let _ = actions.send(SftpAction::Close);
+        }
+        self.focus_pending = false;
+    }
+
+    fn label(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.label = text.clone();
+            if let Some(id) = shared.active
+                && let Some(session) = shared.sessions.iter_mut().find(|item| item.id == id)
+            {
+                session.title = text;
+            }
         }
     }
 
     fn refresh_status(&mut self) {
-        let label = self
-            .shared
-            .lock()
-            .map(|shared| shared.label.clone())
-            .unwrap_or_default();
-        let status = format!(
-            "{}  |  {}×{}  |  {}",
-            self.terminal.title(),
-            self.terminal.cols(),
-            self.terminal.rows(),
-            label
-        );
+        let (label, title, cols, rows) = {
+            let Ok(shared) = self.shared.lock() else {
+                return;
+            };
+            let Some(session) = shared.active_session() else {
+                return;
+            };
+            let (title, cols, rows) = session
+                .terminal
+                .lock()
+                .map(|terminal| (terminal.title(), terminal.cols(), terminal.rows()))
+                .unwrap_or_else(|_| ("lieterm".to_owned(), 80, 24));
+            (shared.label.clone(), title, cols, rows)
+        };
+        let status = format!("{title}  |  {cols}×{rows}  |  {label}");
         if let Ok(mut shared) = self.shared.lock() {
             shared.status = status;
         }
     }
 
-    /// 启动本地 shell：与 SSH 共用 input 通道与事件，只是不再经过网络。
-    fn start_local(&mut self, shell: String, ctx: &mut WindowContext<'_>) {
+    /// 启动本地 shell：每个标签有自己的输入通道，事件也带 session id。
+    fn start_local(&mut self, session: SessionId, shell: String) {
         let (input_tx, input_rx) = unbounded_channel();
-        if let Ok(shared) = self.shared.lock()
-            && let Ok(mut slot) = shared.input.lock()
+        let is_active = self
+            .shared
+            .lock()
+            .is_ok_and(|shared| shared.active == Some(session));
+        let mut cols = 80;
+        let mut rows = 24;
+        let mut slot = None;
+        if let Ok(mut shared) = self.shared.lock()
+            && let Some(target) = shared.sessions.iter_mut().find(|item| item.id == session)
         {
-            *slot = Some(input_tx.clone());
+            *target.input.lock().expect("input slot 未中毒") = Some(input_tx.clone());
+            slot = Some(Arc::clone(&target.input));
+            (cols, rows) = target
+                .terminal
+                .lock()
+                .map(|terminal| (terminal.cols(), terminal.rows()))
+                .unwrap_or((80, 24));
+        }
+        if is_active
+            && let Some(slot) = slot
+            && let Ok(mut shared) = self.shared.lock()
+        {
+            shared.input = slot;
         }
         self.label(format!("正在启动 {shell}…"));
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.screen = Screen::Connecting;
-            shared.dialog_open = false;
-        }
         local::spawn(
             &shell,
-            u16::try_from(self.terminal.cols()).unwrap_or(u16::MAX),
-            u16::try_from(self.terminal.rows()).unwrap_or(u16::MAX),
+            u16::try_from(cols).unwrap_or(u16::MAX),
+            u16::try_from(rows).unwrap_or(u16::MAX),
             input_rx,
-            self.bridge.clone(),
+            self.bridge.for_session(session),
         );
-        // 试验模式：启动后自动下发一条命令，方便无键盘交互地验证渲染链路。
         if let Ok(command) = std::env::var("LIETERM_LOCAL_CMD") {
             let _ = input_tx.send(UiEvent::Input(format!("{command}\r\n").into_bytes()));
         }
-        ctx.invalidate();
     }
 
-    fn disconnect(&mut self) {
-        if let Some(actions) = self.sftp_actions.take() {
-            let _ = actions.send(SftpAction::Close);
-        }
-        if let Ok(shared) = self.shared.lock()
-            && let Ok(mut slot) = shared.input.lock()
+    fn connect_ssh(&mut self, session: SessionId, mut options: ConnectOptions) {
+        let (input_tx, input_rx) = unbounded_channel();
+        let is_active = self
+            .shared
+            .lock()
+            .is_ok_and(|shared| shared.active == Some(session));
+        let mut slot = None;
+        if let Ok(mut shared) = self.shared.lock()
+            && let Some(target) = shared.sessions.iter_mut().find(|item| item.id == session)
         {
-            *slot = None;
+            let (cols, rows) = target
+                .terminal
+                .lock()
+                .map(|terminal| (terminal.cols(), terminal.rows()))
+                .unwrap_or((80, 24));
+            options.cols = cols as u32;
+            options.rows = rows as u32;
+            *target.input.lock().expect("input slot 未中毒") = Some(input_tx);
+            slot = Some(Arc::clone(&target.input));
         }
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.screen = Screen::Idle;
-            shared.dialog_open = true;
-            shared.label = String::new();
-            shared.sftp = SftpState::default();
+        if is_active
+            && let Some(slot) = slot
+            && let Ok(mut shared) = self.shared.lock()
+        {
+            shared.input = slot;
         }
-        self.terminal.advance(b"\x1b[2J\x1b[H");
-        self.focus_pending = false;
+        ssh::spawn(
+            &self.runtime,
+            options,
+            input_rx,
+            self.bridge.for_session(session),
+        );
+    }
+
+    fn duplicate_session(&mut self, id: SessionId) {
+        let kind = {
+            let Ok(shared) = self.shared.lock() else {
+                return;
+            };
+            shared
+                .sessions
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| item.kind.clone())
+        };
+        let Some(kind) = kind else {
+            return;
+        };
+        match kind {
+            SessionKind::Local { shell } => {
+                let new_id = self.new_session(
+                    SessionKind::Local {
+                        shell: shell.clone(),
+                    },
+                    shell.clone(),
+                );
+                self.start_local(new_id, shell);
+            }
+            SessionKind::Ssh { options } => {
+                let title = format!("{}@{}:{}", options.user, options.host, options.port);
+                let new_id = self.new_session(
+                    SessionKind::Ssh {
+                        options: options.clone(),
+                    },
+                    title,
+                );
+                self.connect_ssh(new_id, *options);
+            }
+        }
     }
 }
 
 impl AppHandler for LietermApp {
     fn build_ui(&mut self, ctx: &mut WindowContext<'_>) {
+        ctx.runtime
+            .ui_mut()
+            .set_theme(zzzui::widget::UiTheme::light());
         let mut root = Root::new(Arc::clone(&self.shared), self.actions_tx.clone());
         if let Ok(shell) = std::env::var("LIETERM_LOCAL") {
             for (index, (name, _)) in SHELLS.iter().enumerate() {
@@ -335,54 +715,86 @@ impl AppHandler for LietermApp {
 
     fn on_frame(&mut self, ctx: &mut WindowContext<'_>) {
         if let Some(shell) = self.pending_local.take() {
-            self.start_local(shell, ctx);
+            let id = self.new_session(
+                SessionKind::Local {
+                    shell: shell.clone(),
+                },
+                shell.clone(),
+            );
+            self.start_local(id, shell);
         }
 
-        let mut dirty = false;
+        let viewport = ctx.runtime.viewport();
+        let scale = ctx.runtime.scale();
+        if let Ok(mut shared) = self.shared.lock() {
+            let scale_changed = shared.scale != scale;
+            shared.scale = scale;
+            shared.width = viewport.width;
+            shared.height = viewport.height;
+            if scale_changed {
+                for session in &mut shared.sessions {
+                    session.dirty = true;
+                }
+                shared.term_dirty = true;
+            }
+        }
+
         while let Ok(action) = self.actions_rx.try_recv() {
             match action {
-                UiAction::Connect { mut options, input } => {
-                    options.cols = self.terminal.cols() as u32;
-                    options.rows = self.terminal.rows() as u32;
-                    self.label(format!(
-                        "正在连接 {}@{}:{}…",
-                        options.user, options.host, options.port
-                    ));
-                    if let Ok(mut shared) = self.shared.lock() {
-                        shared.screen = Screen::Connecting;
-                        shared.dialog_open = false;
+                UiAction::OpenLocal { shell } => {
+                    let id = self.new_session(
+                        SessionKind::Local {
+                            shell: shell.clone(),
+                        },
+                        shell.clone(),
+                    );
+                    self.start_local(id, shell);
+                }
+                UiAction::OpenSsh { options } => {
+                    let title = format!("{}@{}:{}", options.user, options.host, options.port);
+                    let payload = options.clone();
+                    let id = self.new_session(
+                        SessionKind::Ssh {
+                            options: Box::new(payload.clone()),
+                        },
+                        title,
+                    );
+                    self.connect_ssh(id, payload);
+                }
+                UiAction::Clear(session) => {
+                    if let Ok(mut shared) = self.shared.lock()
+                        && let Some(target) =
+                            shared.sessions.iter_mut().find(|item| item.id == session)
+                        && let Ok(mut terminal) = target.terminal.lock()
+                    {
+                        terminal.advance(b"\x1b[2J\x1b[H");
                     }
-                    ssh::spawn(&self.runtime, options, input, self.bridge.clone());
-                    dirty = true;
+                    self.mark_term_dirty(session);
                 }
-                UiAction::ConnectLocal { shell } => {
-                    self.start_local(shell, ctx);
-                    dirty = true;
-                }
-                UiAction::Clear => {
-                    self.terminal.advance(b"\x1b[2J\x1b[H");
-                    dirty = true;
-                }
-                UiAction::Disconnect => {
-                    self.disconnect();
-                    dirty = true;
-                }
+                UiAction::Disconnect(session) => self.close_session(session),
+                UiAction::Select(session) => self.select_session(session),
+                UiAction::Duplicate(session) => self.duplicate_session(session),
                 UiAction::Quit => {
                     ctx.opener.close(ctx.id);
                     return;
                 }
-                UiAction::Scroll(delta) => {
+                UiAction::Scroll { session, delta } => {
                     let lines = (-(delta / term::CELL_HEIGHT)).round() as i32;
                     if lines != 0 {
-                        self.terminal.scroll(lines);
-                        dirty = true;
+                        if let Ok(mut shared) = self.shared.lock()
+                            && let Some(target) =
+                                shared.sessions.iter_mut().find(|item| item.id == session)
+                            && let Ok(mut terminal) = target.terminal.lock()
+                        {
+                            terminal.scroll(lines);
+                        }
+                        self.mark_term_dirty(session);
                     }
                 }
                 UiAction::SftpOpen { options } => {
                     let (actions, rx) = unbounded_channel();
                     sftp::spawn(&self.runtime, options, rx, self.bridge.clone());
                     self.sftp_actions = Some(actions);
-                    dirty = true;
                 }
                 UiAction::SftpAction(action) => {
                     if let Some(actions) = &self.sftp_actions {
@@ -393,41 +805,78 @@ impl AppHandler for LietermApp {
                     if let Some(actions) = self.sftp_actions.take() {
                         let _ = actions.send(SftpAction::Close);
                     }
-                    dirty = true;
                 }
             }
         }
 
-        while let Ok(event) = self.events_rx.try_recv() {
+        while let Ok(SessionEvent { session, event }) = self.events_rx.try_recv() {
             match event {
                 SshEvent::Connected(label) => {
-                    self.label(label);
-                    if let Ok(mut shared) = self.shared.lock() {
-                        shared.screen = Screen::Session;
-                        shared.dialog_open = false;
+                    if session == 0 {
+                        self.label(label);
+                    } else if let Ok(mut shared) = self.shared.lock() {
+                        let is_active = shared.active == Some(session);
+                        if let Some(target) =
+                            shared.sessions.iter_mut().find(|item| item.id == session)
+                        {
+                            target.screen = Screen::Session;
+                            target.title = label.clone();
+                            target.dirty = true;
+                            if is_active {
+                                shared.screen = Screen::Session;
+                                shared.label = label;
+                                shared.term_dirty = true;
+                                self.focus_pending = true;
+                            }
+                        }
                     }
-                    self.focus_pending = true;
-                    dirty = true;
                 }
                 SshEvent::Data(bytes) => {
-                    self.terminal.advance(&bytes);
-                    dirty = true;
+                    if let Ok(mut shared) = self.shared.lock()
+                        && let Some(target) =
+                            shared.sessions.iter_mut().find(|item| item.id == session)
+                    {
+                        if let Ok(mut terminal) = target.terminal.lock() {
+                            terminal.advance(&bytes);
+                        }
+                        target.dirty = true;
+                        if shared.active == Some(session) {
+                            shared.term_dirty = true;
+                        }
+                    }
                 }
                 SshEvent::Error(message) => {
-                    self.label(message);
-                    if let Ok(mut shared) = self.shared.lock() {
-                        shared.screen = Screen::Failed;
-                        shared.dialog_open = true;
+                    if let Ok(mut shared) = self.shared.lock()
+                        && let Some(target) =
+                            shared.sessions.iter_mut().find(|item| item.id == session)
+                    {
+                        target.screen = Screen::Failed;
+                        target.title = message.clone();
+                        if shared.active == Some(session) {
+                            shared.screen = Screen::Failed;
+                            shared.label = message;
+                        }
                     }
-                    dirty = true;
                 }
                 SshEvent::Closed => {
-                    if let Ok(mut shared) = self.shared.lock()
-                        && shared.screen == Screen::Session
-                    {
-                        shared.label.push_str("  (连接已关闭)");
+                    if let Ok(mut shared) = self.shared.lock() {
+                        let is_active = shared.active == Some(session);
+                        let title = if let Some(target) =
+                            shared.sessions.iter_mut().find(|item| item.id == session)
+                        {
+                            target.screen = Screen::Idle;
+                            target.title.push_str("  (连接已关闭)");
+                            Some(target.title.clone())
+                        } else {
+                            None
+                        };
+                        if is_active {
+                            shared.screen = Screen::Idle;
+                            if let Some(title) = title {
+                                shared.label = title;
+                            }
+                        }
                     }
-                    dirty = true;
                 }
                 SshEvent::SftpReady { path, entries } => {
                     if let Ok(mut shared) = self.shared.lock() {
@@ -436,7 +885,6 @@ impl AppHandler for LietermApp {
                         shared.sftp.selected = None;
                         shared.sftp.notice = format!("SFTP 目录：{path}");
                     }
-                    dirty = true;
                 }
                 SshEvent::SftpListing { path, entries } => {
                     if let Ok(mut shared) = self.shared.lock() {
@@ -446,123 +894,40 @@ impl AppHandler for LietermApp {
                             format!("{}（{} 项）", path, entries.len().saturating_sub(1));
                         shared.sftp.entries = entries;
                     }
-                    dirty = true;
                 }
                 SshEvent::SftpNotice(message) => {
                     if let Ok(mut shared) = self.shared.lock() {
                         shared.sftp.notice = message;
                     }
-                    dirty = true;
                 }
                 SshEvent::SftpError(message) => {
                     if let Ok(mut shared) = self.shared.lock() {
                         shared.sftp.notice = format!("错误：{message}");
                     }
-                    dirty = true;
                 }
             }
         }
 
-        // 远程标题（OSC 0/2）→ 窗口标题；只在变化时下发。
-        let title = self.terminal.title();
+        let title = match self.shared.lock() {
+            Ok(shared) => shared.active_session().map_or_else(
+                || "lieterm".to_owned(),
+                |session| {
+                    session
+                        .terminal
+                        .lock()
+                        .map_or_else(|_| "lieterm".to_owned(), |terminal| terminal.title())
+                },
+            ),
+            Err(_) => "lieterm".to_owned(),
+        };
         if title != self.last_title {
             self.last_title = title.clone();
             ctx.set_title(&format!("{title} — lieterm"));
         }
 
-        // 终端光标是自绘的：用 0.5s 周期的重绘驱动闪烁（没有光标也算一帧静止）。
-        let in_session = self
-            .shared
-            .lock()
-            .map(|shared| shared.screen == Screen::Session)
-            .unwrap_or(false);
-        if in_session {
-            let now = Instant::now();
-            if now >= self.next_blink {
-                self.cursor_visible = !self.cursor_visible;
-                self.terminal.set_cursor_visible(self.cursor_visible);
-                self.next_blink = now + Duration::from_millis(530);
-                dirty = true;
-            }
-            // 宿主级定时帧：到点由平台自动重绘，不再依赖后台线程 `redraw`。
-            ctx.wake_in((self.next_blink - now).as_secs_f64().max(0.0));
-        }
-
-        let viewport = ctx.runtime.viewport();
-        let scale = ctx.runtime.scale();
-        let sftp_inset = if self
-            .shared
-            .lock()
-            .map(|shared| shared.sftp.open)
-            .unwrap_or(false)
-        {
-            SIDEBAR_WIDTH
-        } else {
-            0.0
-        };
-        let term_width = (viewport.width - sftp_inset).max(1.0);
-        let term_height = (viewport.height - MENUBAR_HEIGHT - STATUS_HEIGHT).max(1.0);
-        if (term_width, term_height) != self.last_viewport {
-            self.last_viewport = (term_width, term_height);
-            let cols = ((term_width - 8.0) / self.terminal.cell_width()).floor() as usize;
-            let cols = cols.clamp(20, 400);
-            let rows = (term_height / term::CELL_HEIGHT).floor() as usize;
-            let rows = rows.clamp(6, 200);
-            self.terminal.resize(cols, rows);
-            if let Ok(mut shared) = self.shared.lock() {
-                shared.width = viewport.width;
-                shared.height = viewport.height;
-            }
-            let px_width = (term_width * scale).round().max(1.0) as u32;
-            let px_height = (term_height * scale).round().max(1.0) as u32;
-            if let Ok(shared) = self.shared.lock()
-                && let Ok(slot) = shared.input.lock()
-                && let Some(sender) = slot.as_ref()
-            {
-                let _ = sender.send(UiEvent::Resize {
-                    cols: cols as u32,
-                    rows: rows as u32,
-                    px_width,
-                    px_height,
-                });
-            }
-            dirty = true;
-        }
-
-        if dirty {
-            let px_width = ctx.runtime.frame().width();
-            let px_height = ctx.runtime.frame().height();
-            let render_start = Instant::now();
-            self.terminal.render(
-                px_width,
-                px_height,
-                scale,
-                MENUBAR_HEIGHT * scale,
-                sftp_inset * scale,
-            );
-            let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
-            if std::env::var_os("LIETERM_TRACE").is_some() {
-                let image = self.terminal.image();
-                eprintln!(
-                    "[lieterm] frame={}x{} image={:?} received={} screen_lines={} cols={} rows={} render={render_ms:.2}ms",
-                    px_width,
-                    px_height,
-                    image.as_ref().map(|image| (image.width, image.height)),
-                    self.terminal.received(),
-                    self.terminal.screen_lines(),
-                    self.terminal.cols(),
-                    self.terminal.rows()
-                );
-            }
-            // 整窗底图 + 状态栏声明；像素与声明各自报告失效。
-            ctx.runtime.set_background_image(self.terminal.image());
-            self.refresh_status();
-            ctx.invalidate();
-        }
+        self.refresh_status();
 
         if self.focus_pending {
-            // 声明重建发生在本帧的 `run_frame` 里：`KeyCapture` 还没进实体表时
-            // 找不到捕获面，再排一帧即可。
             if ctx.runtime.focus_passive() {
                 self.focus_pending = false;
             } else {

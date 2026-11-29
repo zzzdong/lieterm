@@ -146,6 +146,10 @@ impl Terminal {
         self.cell_width
     }
 
+    pub fn family(&self) -> &str {
+        &self.family
+    }
+
     /// 远程标题（OSC 0/2）；没有设置过时回退到 `lieterm`。
     pub fn title(&self) -> String {
         self.title

@@ -61,23 +61,50 @@ cargo run --release
 - `src/ssh.rs`：russh 连接、known_hosts 校验、私钥/密码/键盘交互认证、PTY、shell、双向数据中继。
 - `src/known_hosts.rs` / `src/ssh_config.rs`：OpenSSH `known_hosts` 与精简 `~/.ssh/config` 解析。
 - `src/sftp.rs`：`russh-sftp` 子系统、目录列表 / 上传 / 下载任务；复用 `ssh::connect_authenticated`。
-- `src/app.rs`：登录表单、终端画面、`KeyCapture` 捕获面、事件泵与状态栏。整帧位图走
-  `Runtime::set_background_image`（按画布物理尺寸 1:1 铺底），状态栏是普通 Widget 声明；
-  宿主在 `on_frame` 里改了声明字段后调用 `ctx.invalidate()`。
+- `src/app.rs`：事件泵与窗口状态；只把视口 / 缩放 / 终端数据写进 `Shared` 并标记脏，
+  不再自己算终端矩形、不再铺整窗底图。
+- `src/ui.rs`：唯一的自定义 `Widget`（`Root`）。终端是布局内的一个画面：
+  `NodeData::Image`（`ImageFit::Fill`）显示光栅化结果，绝对定位的 passive `TextInput`
+  覆盖其上只借焦点与键盘；尺寸、DPI、滚动条位置全部由 DOM/layout 决定。
+
+## 布局（SecureCRT / VSCode 风格）
+
+```text
+菜单栏（文件/会话/帮助）
+工具栏（新建连接 · 断开 · 清屏 · 侧栏 · SFTP）
+工作区 ─ 左侧栏 260px（保存的连接 | SFTP，可折叠）│ 终端（会话标签条 + 画面）
+快捷命令行（输入框 · 发送 · 清屏/日期/帮助宏）
+状态栏（标题 · 列×行 · 连接标签）
+```
+
+- 整体使用 `UiTheme::light()` 浅色主题；终端画布本身仍是深色 ANSI 配色。
+- 侧栏“保存的连接”列出 `~/.lieterm/sessions.tsv` 中的记录（不保存密码）；在“新建连接”
+  对话框填好信息后点“保存连接”，回到侧栏**双击**该行即可快速连接。
+- 侧栏的 `sidebar_open` / `sidebar_tab` 与保存记录版本 `saved_rev` 都存在 `Shared`，
+  Toolbar 按钮和页签点击只改状态；`Root::tick` 观察到变化才重建工作区，终端像素缓存不受影响。
+- 终端区域顶部是多会话标签条：每个标签一个独立 `Terminal` / 输入通道，点标签切换，
+  `+` 打开新建连接；**右键标签**可“复制会话”或“关闭会话”。SSH 复制会话会复用同一份
+  连接参数（含认证信息，仅内存）重新建连；本地会话复制复用同一 shell。
+- 后台事件由 `Bridge::for_session(id)` 打上会话 id，`Shared::sessions` 是会话状态唯一真源，
+  后台数据不会写进当前活动标签。
+- 对话框为左对齐表单 + 右下角按钮（取消 / 保存连接 / 连接）；取消会同步
+  `Shared::dialog_open`，不会被下一帧 `tick` 重新打开。
+- 快捷命令行的“发送”把文本加 `\r` 写入会话输入通道；宏按钮发送 `clear` / `date` / `help`。
+  未连接时这些按钮无副作用。
 
 ## 依赖的 zzzui 能力
 
 全部是 `../zzzui` 的公开 API，不再有本地补丁：
 
-1. `Decl::TextInput::passive`（`as_key_capture()`）/ `widget::KeyCapture`：只借焦点和键盘，
-   不改文本、不画插入符；按键与滚轮以 `RawCommand::Key` / `RawCommand::Wheel` 上报。
+1. `NodeData::TextInput { passive: true, .. }`：只借焦点和键盘，不改文本、不画插入符；
+   按键与滚轮以 `RawCommand::Key` / `RawCommand::Wheel` 上报。
 2. `Runtime::focus_passive()`：连接建立后把键盘交给第一个捕获面（不必自己遍历实体表）。
-3. `Runtime::set_background_image(Option<ImageData>)`：整窗像素 1:1 铺底，场景图元叠在上面。
-4. `WindowContext::invalidate()`：宿主消费外部数据后请求重建声明；`WindowOpener::redraw(id)`
-   只负责把窗口排进重绘，后台线程可以安全调用。
-5. `Decl::Image::fit(ImageFit::Fill)`：需要把位图当图元显示时，关掉等比缩放。
-6. `UpdateCtx::request_frame()`：`on_command` 里把动作交给外部通道后补一帧，
-   下一帧的 `on_frame` 才会消费它（仅 `mark_dirty` 不会自动补帧）。
+3. `NodeData::Image { fit: ImageFit::Fill, .. }` + `Ctx::set_data`：终端位图是 DOM 节点，
+   重画只登记该节点矩形，不再整窗 damage。
+4. `Widget::wake_in` + `RawCommand::Timer`：光标闪烁由 Widget 自己的定时器驱动，
+   精确剩余秒数、失焦即停。
+5. `WindowOpener::redraw(id)`：后台线程安全地把窗口排进重绘；真正的失效由写方上报到
+   `Shared::term_dirty`，Widget 在 `tick` 里消费。
 
 ## 当前限制
 
@@ -89,6 +116,7 @@ cargo run --release
   `letter-spacing` 把每个 CJK 补到正好两格；窄字符段同样按列定位。parley 只负责字形与
   segment 内排版，不再决定跨段位置。像素级核对：20 个 CJK 后的 `X` 与 40 个 ASCII 后的
   `X` 落在同一列。
-- 光标闪烁由 `WindowContext::wake_in` 驱动的宿主级定时帧实现（0.53 s）。
+- 光标闪烁由终端 Widget 的 `wake_in` 定时器驱动（0.53 s）。
 - 性能参考（release，960×640）：ASCII 满屏约 8 ms/帧，全中文满屏（32 行 × 60 字）约 21 ms/帧
-  （耗时在 parley 排版与 vello 绘制字形，不在网格定位）。
+  （耗时在 parley 排版与 vello 绘制字形，不在网格定位）。终端已改为节点内重绘，
+  但仍是整屏 Scene 重建；脏行缓存尚未做。
