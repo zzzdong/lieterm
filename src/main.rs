@@ -9,7 +9,7 @@ mod term;
 mod ui;
 
 use anyhow::Result;
-use zzzui::platform::{WindowOptions, run};
+use weaveui::platform::{WindowOptions, run};
 
 use crate::{app::LietermApp, term::Terminal};
 

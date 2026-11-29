@@ -1,8 +1,8 @@
-//! zzzui 应用层：连接对话框（本地 / SSH）+ 终端画面 + 菜单栏 + 后台事件泵。
+//! weaveui 应用层：连接对话框（本地 / SSH）+ 终端画面 + 菜单栏 + 后台事件泵。
 //!
 //! 启动即打开一个模态对话框：两个选项卡（本地终端 / SSH），本地终端用下拉选择 shell。
-//! 菜单栏的「文件 / 会话 / 帮助」下拉与 shell 下拉都走 zzzui 的 `MenuItem` 浮层；
-//! 终端像素是 Widget 树内的 `NodeData::Image`，不再是整窗底图。
+//! 菜单栏的「文件 / 会话 / 帮助」下拉与 shell 下拉都走 weaveui 的 `MenuItem` 浮层；
+//! 终端像素是 Component 树内的 `NodeData::Image`，不再是整窗底图。
 
 use std::collections::HashMap;
 use std::fs;
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use zzzui::platform::{AppHandler, WindowContext, WindowId, WindowOpener};
+use weaveui::platform::{AppHandler, WindowContext, WindowId, WindowOpener};
 
 use crate::{
     local, sftp,
@@ -131,7 +131,7 @@ pub struct SftpEntry {
     pub size: u64,
 }
 
-/// SFTP 侧边栏状态（由后台事件更新，Widget 每帧读取）。
+/// SFTP 侧边栏状态（由后台事件更新，Component 每帧读取）。
 #[derive(Clone, Debug, Default)]
 pub struct SftpState {
     pub open: bool,
@@ -255,9 +255,9 @@ pub struct Shared {
     pub label: String,
     /// 状态栏最终显示文本。
     pub status: String,
-    /// 逻辑像素到设备像素的比例；终端光栅化在 Widget 内按节点矩形使用它。
+    /// 逻辑像素到设备像素的比例；终端光栅化在 Component 内按节点矩形使用它。
     pub scale: f64,
-    /// 终端画面是否需要重画；由写入终端的一方置位，Widget 在 `tick` 里消费。
+    /// 终端画面是否需要重画；由写入终端的一方置位，Component 在 `tick` 里消费。
     pub term_dirty: bool,
     /// 左侧栏是否展开（工具栏按钮切换；收起时为 0 宽）。
     pub sidebar_open: bool,
@@ -265,7 +265,7 @@ pub struct Shared {
     pub sidebar_tab: usize,
     /// 侧栏里可双击连接的保存记录。
     pub saved: Vec<SavedSession>,
-    /// 保存记录变化计数；Widget 靠它决定何时重建会话页。
+    /// 保存记录变化计数；Component 靠它决定何时重建会话页。
     pub saved_rev: u64,
     /// 是否允许系统 IME（默认关闭：终端里输入 ASCII 命令时不该被拼音组合）。
     pub ime: bool,
@@ -280,7 +280,7 @@ pub struct Shared {
     pub active: Option<SessionId>,
     /// 下一个会话 id（单调递增，关闭后不复用）。
     pub next_session_id: SessionId,
-    /// 会话列表 / 活动项变化计数，Widget 据此重建标签条。
+    /// 会话列表 / 活动项变化计数，Component 据此重建标签条。
     pub sessions_rev: u64,
 }
 
@@ -791,7 +791,7 @@ impl AppHandler for LietermApp {
     fn build_ui(&mut self, ctx: &mut WindowContext<'_>) {
         ctx.runtime
             .ui_mut()
-            .set_theme(zzzui::widget::UiTheme::light());
+            .set_theme(weaveui::widget::UiTheme::light());
         let mut root = Root::new(Arc::clone(&self.shared), self.actions_tx.clone());
         if let Ok(shell) = std::env::var("LIETERM_LOCAL") {
             for (index, (name, _)) in SHELLS.iter().enumerate() {
@@ -801,7 +801,7 @@ impl AppHandler for LietermApp {
                 }
             }
         }
-        ctx.runtime.mount_widget(root);
+        ctx.runtime.mount(root);
     }
 
     fn window_opened(&mut self, ctx: &mut WindowContext<'_>) {

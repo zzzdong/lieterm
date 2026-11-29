@@ -3,16 +3,15 @@
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::Instant;
 
-use zzzui::dom::{
-    AlignItems, EventFlow, FontSpec, Icon, ImageData, ImageFit, ImageQuality, JustifyContent,
-    Length, NodeData, NodeId, OverlaySpec, PointerButton, PointerEvents, PositionType, RawCommand,
-    Style, TextAlign, UiEvent, UiEventKind,
+use weaveui::dom::{
+    AlignItems, Element, EventFlow, FontSpec, Icon, ImageData, ImageFit, ImageQuality,
+    JustifyContent, Length, NodeData, OverlaySpec, PointerButton, PointerEvents, PositionType,
+    RawCommand, Style, TextAlign, UiEvent, UiEventKind,
 };
-use zzzui::geom::{Color, Corners, Edges, Size};
-use zzzui::widget::{
-    BgToken, BorderToken, Button, ButtonVariant, Ctx, MenuBar, MenuBarAction, MenuItem,
+use weaveui::geom::{Color, Corners, Edges, Size};
+use weaveui::widget::{
+    BgToken, BorderToken, Button, ButtonVariant, Component, Ctx, MenuBar, MenuBarAction, MenuItem,
     MenuItemAction, OverlayHandle, Row, Scroll, Shade, Tabs, TabsTheme, TextField, TextToken,
-    Widget,
 };
 
 use crate::app::{
@@ -29,6 +28,27 @@ const STATUS_HEIGHT: f64 = term::STATUS_HEIGHT;
 const TIMER_BLINK: u64 = 1;
 const TIMER_RELAYOUT: u64 = 2;
 const BLINK_SECONDS: f64 = 0.53;
+/// 旧库的整份写入在这里拆成两条通道。
+fn apply_style(cx: &mut Ctx<'_>, node: Element, style: Style) {
+    cx.set_layout(node, style.layout);
+    cx.set_visual(node, style.visual);
+}
+
+/// 终端捕获面的数据：字段固定，只有 IME 开关随 Shared 变化。
+fn capture_data(ime: bool) -> NodeData {
+    NodeData::TextInput {
+        initial: "".into(),
+        placeholder: "".into(),
+        font: FontSpec::default(),
+        multiline: false,
+        secure: false,
+        placeholder_color: None,
+        selection_color: None,
+        passive: true,
+        ime,
+    }
+}
+
 const MENUS: &[(&str, &[&str])] = &[
     ("文件", &["新建连接", "退出"]),
     ("会话", &["清屏", "断开", "SFTP 侧边栏"]),
@@ -39,8 +59,8 @@ const MENUS: &[(&str, &[&str])] = &[
 struct DialogUi {
     handle: OverlayHandle,
     tabs: Tabs,
-    body: NodeId,
-    body_children: Vec<NodeId>,
+    body: Element,
+    body_children: Vec<Element>,
     fields: Option<DialogFields>,
     shell: Option<MenuItem>,
     cancel: Button,
@@ -50,28 +70,28 @@ struct DialogUi {
 
 #[derive(Clone, Copy)]
 struct DialogFields {
-    name: NodeId,
-    host: NodeId,
-    port: NodeId,
-    user: NodeId,
-    password: NodeId,
-    identity: NodeId,
+    name: Element,
+    host: Element,
+    port: Element,
+    user: Element,
+    password: Element,
+    identity: Element,
 }
 
 /// SFTP 侧边栏的句柄集合。
 struct SftpUi {
     path: TextField,
     local: TextField,
-    list: NodeId,
-    up: NodeId,
-    refresh: NodeId,
-    enter: NodeId,
-    upload: NodeId,
-    download: NodeId,
-    close: NodeId,
-    notice: NodeId,
-    rows: Vec<NodeId>,
-    hovered: Option<NodeId>,
+    list: Element,
+    up: Element,
+    refresh: Element,
+    enter: Element,
+    upload: Element,
+    download: Element,
+    close: Element,
+    notice: Element,
+    rows: Vec<Element>,
+    hovered: Option<Element>,
     last_signature: String,
 }
 
@@ -86,32 +106,32 @@ struct ToolbarUi {
 
 /// 左侧栏：页签 + 内容区；会话页与 SFTP 页互斥显示。
 struct SidebarUi {
-    root: NodeId,
+    root: Element,
     tabs: Tabs,
-    content: NodeId,
-    children: Vec<NodeId>,
-    new_session: NodeId,
-    session_row: Option<NodeId>,
-    saved_rows: Vec<(NodeId, usize)>,
+    content: Element,
+    children: Vec<Element>,
+    new_session: Element,
+    session_row: Option<Element>,
+    saved_rows: Vec<(Element, usize)>,
 }
 
 /// 快捷命令行：输入框 + 发送 + 宏按钮。
 struct CommandUi {
     field: TextField,
-    send: NodeId,
-    macros: Vec<NodeId>,
+    send: Element,
+    macros: Vec<Element>,
 }
 
 /// 终端画面：布局内的图像节点 + 覆盖其上的被动键盘捕获面。
 struct TerminalSurface {
-    root: NodeId,
-    tabs: Vec<(NodeId, SessionId)>,
-    tab_new: NodeId,
+    root: Element,
+    tabs: Vec<(Element, SessionId)>,
+    tab_new: Element,
     context_menu_local: MenuItem,
     context_menu_ssh: MenuItem,
     context_target: Option<SessionId>,
-    image: NodeId,
-    capture: NodeId,
+    image: Element,
+    capture: Element,
     last_size: Size,
     last_scale: f64,
     last_cols: usize,
@@ -132,11 +152,11 @@ pub struct Root {
     tab: usize,
     shell: usize,
 
-    root: NodeId,
-    body: NodeId,
-    body_children: Vec<NodeId>,
-    status: NodeId,
-    hint: NodeId,
+    root: Element,
+    body: Element,
+    body_children: Vec<Element>,
+    status: Element,
+    hint: Element,
     terminal_surface: Option<TerminalSurface>,
     menu_bar: Option<MenuBar>,
     toolbar: Option<ToolbarUi>,
@@ -158,7 +178,7 @@ pub struct Root {
     last_width: f64,
     last_height: f64,
     cursor_visible: bool,
-    last_click: Option<(NodeId, Instant)>,
+    last_click: Option<(Element, Instant)>,
 }
 
 impl Root {
@@ -174,11 +194,11 @@ impl Root {
             identity: String::new(),
             tab: 0,
             shell: 0,
-            root: NodeId::default(),
-            body: NodeId::default(),
+            root: Element::default(),
+            body: Element::default(),
             body_children: Vec::new(),
-            status: NodeId::default(),
-            hint: NodeId::default(),
+            status: Element::default(),
+            hint: Element::default(),
             terminal_surface: None,
             menu_bar: None,
             toolbar: None,
@@ -390,7 +410,7 @@ impl Root {
                 }
             }
             (1, 2) => self.toggle_sftp(),
-            (2, 0) => self.set_label("lieterm 0.1 · zzzui 终端试作"),
+            (2, 0) => self.set_label("lieterm 0.1 · weaveui 终端试作"),
             _ => {}
         }
     }
@@ -416,10 +436,10 @@ impl Root {
             )
         };
         let mut root_style = Style::default();
-        root_style.layout.direction = zzzui::dom::FlexDirection::Column;
+        root_style.layout.direction = weaveui::dom::FlexDirection::Column;
         root_style.layout.width = Length::px(width);
         root_style.layout.height = Length::px(height);
-        cx.set_style(self.root, root_style);
+        apply_style(cx, self.root, root_style);
 
         if sidebar_open {
             let sidebar = self.build_sidebar(cx, self.body, sidebar_tab);
@@ -457,7 +477,7 @@ impl Root {
                     .map(|s| s.label.clone())
                     .unwrap_or_default()
             };
-            self.hint = zzzui::widget::Text::build(cx, self.body, hint, FontSpec::default()).root;
+            self.hint = weaveui::widget::Text::build(cx, self.body, hint, FontSpec::default()).root;
             self.body_children.push(self.hint);
         }
         if let Ok(mut shared) = self.shared.lock() {
@@ -474,10 +494,10 @@ impl Root {
         self.last_height = height;
     }
 
-    fn build_toolbar(&self, cx: &mut Ctx<'_>, parent: NodeId) -> ToolbarUi {
+    fn build_toolbar(&self, cx: &mut Ctx<'_>, parent: Element) -> ToolbarUi {
         let bar = cx.create_child(parent, NodeData::Div);
         let mut style = Style::default();
-        style.layout.direction = zzzui::dom::FlexDirection::Row;
+        style.layout.direction = weaveui::dom::FlexDirection::Row;
         style.layout.align_items = AlignItems::Center;
         style.layout.height = Length::px(TOOLBAR_HEIGHT);
         style.layout.padding = Edges::new(0.0, 8.0, 0.0, 8.0);
@@ -485,7 +505,7 @@ impl Root {
         style.visual.background = cx.theme().bg(BgToken::SecondaryContainer);
         style.visual.border_color = cx.theme().border(BorderToken::Level2);
         style.layout.border = Edges::new(0.0, 0.0, 1.0, 0.0);
-        cx.set_style(bar, style);
+        apply_style(cx, bar, style);
 
         let new_conn = icon_only_button(cx, bar, Icon::Plus, "新建连接");
         toolbar_separator(cx, bar);
@@ -503,10 +523,10 @@ impl Root {
         }
     }
 
-    fn build_command_bar(&self, cx: &mut Ctx<'_>, parent: NodeId) -> CommandUi {
+    fn build_command_bar(&self, cx: &mut Ctx<'_>, parent: Element) -> CommandUi {
         let bar = cx.create_child(parent, NodeData::Div);
         let mut style = Style::default();
-        style.layout.direction = zzzui::dom::FlexDirection::Row;
+        style.layout.direction = weaveui::dom::FlexDirection::Row;
         style.layout.align_items = AlignItems::Center;
         style.layout.height = Length::px(COMMAND_HEIGHT);
         style.layout.padding = Edges::new(4.0, 8.0, 4.0, 8.0);
@@ -514,7 +534,7 @@ impl Root {
         style.visual.background = cx.theme().bg(BgToken::Container);
         style.visual.border_color = cx.theme().border(BorderToken::Level2);
         style.layout.border = Edges::new(1.0, 0.0, 0.0, 0.0);
-        cx.set_style(bar, style);
+        apply_style(cx, bar, style);
 
         let mut field = TextField::build(cx, bar, "快捷命令（回车或点发送）");
         field.set_width(cx, 320.0);
@@ -535,30 +555,30 @@ impl Root {
         }
     }
 
-    fn build_sidebar(&mut self, cx: &mut Ctx<'_>, parent: NodeId, tab: usize) -> SidebarUi {
+    fn build_sidebar(&mut self, cx: &mut Ctx<'_>, parent: Element, tab: usize) -> SidebarUi {
         let root = cx.create_child(parent, NodeData::Div);
         let mut style = Style::default();
-        style.layout.direction = zzzui::dom::FlexDirection::Column;
+        style.layout.direction = weaveui::dom::FlexDirection::Column;
         style.layout.width = Length::px(SIDEBAR_WIDTH);
         style.layout.padding = Edges::all(8.0);
         style.layout.gap = Size::new(0.0, 6.0);
         style.visual.background = cx.theme().bg(BgToken::SecondaryContainer);
-        cx.set_style(root, style);
+        apply_style(cx, root, style);
 
         let tabs = Tabs::build(cx, root, &["会话", "SFTP"], tab, TabsTheme::Normal);
         let content = cx.create_child(root, NodeData::Div);
         let mut content_style = Style::default();
-        content_style.layout.direction = zzzui::dom::FlexDirection::Column;
+        content_style.layout.direction = weaveui::dom::FlexDirection::Column;
         content_style.layout.flex_grow = 1.0;
         content_style.layout.gap = Size::new(0.0, 6.0);
-        cx.set_style(content, content_style);
+        apply_style(cx, content, content_style);
 
         self.sidebar_ui = Some(SidebarUi {
             root,
             tabs,
             content,
             children: Vec::new(),
-            new_session: NodeId::default(),
+            new_session: Element::default(),
             session_row: None,
             saved_rows: Vec::new(),
         });
@@ -573,7 +593,7 @@ impl Root {
         for child in sidebar.children.drain(..) {
             cx.remove(child);
         }
-        sidebar.new_session = NodeId::default();
+        sidebar.new_session = Element::default();
         sidebar.session_row = None;
         sidebar.saved_rows.clear();
         let content = sidebar.content;
@@ -593,7 +613,7 @@ impl Root {
             .lock()
             .map(|shared| (shared.screen, shared.label.clone()))
             .unwrap_or((Screen::Idle, String::new()));
-        let title = zzzui::widget::Text::build(
+        let title = weaveui::widget::Text::build(
             cx,
             content,
             "会话",
@@ -605,10 +625,10 @@ impl Root {
         .root;
         let mut title_style = Style::default();
         title_style.visual.color = cx.theme().text(TextToken::Primary);
-        cx.set_style(title, title_style);
+        apply_style(cx, title, title_style);
         let row = cx.create_child(content, NodeData::Div);
         let mut row_style = Style::default();
-        row_style.layout.direction = zzzui::dom::FlexDirection::Row;
+        row_style.layout.direction = weaveui::dom::FlexDirection::Row;
         row_style.layout.align_items = AlignItems::Center;
         row_style.layout.height = Length::px(34.0);
         row_style.layout.padding = Edges::new(0.0, 8.0, 0.0, 8.0);
@@ -624,8 +644,8 @@ impl Root {
             Edges::all(0.0)
         };
         row_style.visual.color = cx.theme().text(TextToken::Primary);
-        row_style.visual.cursor = zzzui::dom::Cursor::Pointer;
-        cx.set_style(row, row_style);
+        row_style.visual.cursor = weaveui::dom::Cursor::Pointer;
+        apply_style(cx, row, row_style);
         let name = if label.is_empty() {
             match screen {
                 Screen::Idle => "本地终端（未连接）".to_owned(),
@@ -636,7 +656,7 @@ impl Root {
         } else {
             label
         };
-        let text = zzzui::widget::Text::build(
+        let text = weaveui::widget::Text::build(
             cx,
             row,
             name,
@@ -648,14 +668,14 @@ impl Root {
         let mut text_style = Style::default();
         text_style.visual.inherit_color = true;
         text_style.visual.pointer_events = PointerEvents::None;
-        cx.set_style(text.root, text_style);
+        apply_style(cx, text.root, text_style);
 
         let saved = self
             .shared
             .lock()
             .map(|shared| shared.saved.clone())
             .unwrap_or_default();
-        let saved_title = zzzui::widget::Text::build(
+        let saved_title = weaveui::widget::Text::build(
             cx,
             content,
             "保存的连接（双击连接）",
@@ -667,18 +687,18 @@ impl Root {
         .root;
         let mut saved_title_style = Style::default();
         saved_title_style.visual.color = cx.theme().text(TextToken::Secondary);
-        cx.set_style(saved_title, saved_title_style);
+        apply_style(cx, saved_title, saved_title_style);
 
         let mut saved_rows = Vec::new();
         for (index, session) in saved.iter().enumerate() {
             let row = cx.create_child(content, NodeData::Div);
             let mut row_style = Style::default();
-            row_style.layout.direction = zzzui::dom::FlexDirection::Column;
+            row_style.layout.direction = weaveui::dom::FlexDirection::Column;
             row_style.layout.height = Length::px(36.0);
             row_style.layout.padding = Edges::new(0.0, 8.0, 0.0, 8.0);
             row_style.visual.background = cx.theme().bg(BgToken::ContainerHover);
-            row_style.visual.cursor = zzzui::dom::Cursor::Pointer;
-            cx.set_style(row, row_style);
+            row_style.visual.cursor = weaveui::dom::Cursor::Pointer;
+            apply_style(cx, row, row_style);
             let label = if session.name.is_empty() {
                 session.host.clone()
             } else {
@@ -689,7 +709,7 @@ impl Root {
             } else {
                 format!("{}@{}:{}", session.user, session.host, session.port)
             };
-            let name_node = zzzui::widget::Text::build(
+            let name_node = weaveui::widget::Text::build(
                 cx,
                 row,
                 label,
@@ -699,7 +719,7 @@ impl Root {
                 },
             )
             .root;
-            let detail_node = zzzui::widget::Text::build(
+            let detail_node = weaveui::widget::Text::build(
                 cx,
                 row,
                 detail,
@@ -713,7 +733,7 @@ impl Root {
                 let mut text_style = Style::default();
                 text_style.visual.pointer_events = PointerEvents::None;
                 text_style.visual.color = cx.theme().text(TextToken::Primary);
-                cx.set_style(node, text_style);
+                apply_style(cx, node, text_style);
             }
             saved_rows.push((row, index));
         }
@@ -721,7 +741,7 @@ impl Root {
         let mut new_session = Button::build(cx, content, "+ 新建连接");
         new_session.set_variant(cx, ButtonVariant::Outline);
         let new_session = new_session.root;
-        let hint = zzzui::widget::Text::build(
+        let hint = weaveui::widget::Text::build(
             cx,
             content,
             "工具栏：新建 / 断开 / 清屏 / 侧栏\n命令行：发送文本或触发宏",
@@ -733,7 +753,7 @@ impl Root {
         .root;
         let mut hint_style = Style::default();
         hint_style.visual.color = cx.theme().text(TextToken::Secondary);
-        cx.set_style(hint, hint_style);
+        apply_style(cx, hint, hint_style);
 
         let sidebar = self.sidebar_ui.as_mut().expect("侧栏存在");
         sidebar
@@ -747,16 +767,16 @@ impl Root {
         sidebar.session_row = Some(row);
     }
 
-    fn build_terminal(&self, cx: &mut Ctx<'_>, parent: NodeId, ime: bool) -> TerminalSurface {
+    fn build_terminal(&self, cx: &mut Ctx<'_>, parent: Element, ime: bool) -> TerminalSurface {
         let root = cx.create_child(parent, NodeData::Div);
         let mut style = Style::default();
-        style.layout.direction = zzzui::dom::FlexDirection::Column;
+        style.layout.direction = weaveui::dom::FlexDirection::Column;
         style.layout.flex_grow = 1.0;
-        cx.set_style(root, style);
+        apply_style(cx, root, style);
 
         let tab_bar = cx.create_child(root, NodeData::Div);
         let mut tab_style = Style::default();
-        tab_style.layout.direction = zzzui::dom::FlexDirection::Row;
+        tab_style.layout.direction = weaveui::dom::FlexDirection::Row;
         tab_style.layout.align_items = AlignItems::Center;
         tab_style.layout.height = Length::px(TERM_TAB_HEIGHT);
         tab_style.layout.padding = Edges::new(0.0, 6.0, 0.0, 6.0);
@@ -764,7 +784,7 @@ impl Root {
         tab_style.visual.background = cx.theme().bg(BgToken::SecondaryContainer);
         tab_style.visual.border_color = cx.theme().border(BorderToken::Level2);
         tab_style.layout.border = Edges::new(0.0, 0.0, 1.0, 0.0);
-        cx.set_style(tab_bar, tab_style);
+        apply_style(cx, tab_bar, tab_style);
 
         let sessions = self
             .shared
@@ -787,7 +807,7 @@ impl Root {
         for (index, (id, title, active)) in sessions.iter().enumerate() {
             let tab = cx.create_child(tab_bar, NodeData::Div);
             let mut item_style = Style::default();
-            item_style.layout.direction = zzzui::dom::FlexDirection::Row;
+            item_style.layout.direction = weaveui::dom::FlexDirection::Row;
             item_style.layout.align_items = AlignItems::Center;
             item_style.layout.height = Length::px(TERM_TAB_HEIGHT - 4.0);
             item_style.layout.padding = Edges::new(0.0, 10.0, 0.0, 10.0);
@@ -802,14 +822,14 @@ impl Root {
             } else {
                 Edges::all(0.0)
             };
-            item_style.visual.cursor = zzzui::dom::Cursor::Pointer;
-            cx.set_style(tab, item_style);
+            item_style.visual.cursor = weaveui::dom::Cursor::Pointer;
+            apply_style(cx, tab, item_style);
             let label = if title.is_empty() {
                 format!("会话 {}", index + 1)
             } else {
                 title.clone()
             };
-            let label_node = zzzui::widget::Text::build(
+            let label_node = weaveui::widget::Text::build(
                 cx,
                 tab,
                 label,
@@ -826,7 +846,7 @@ impl Root {
             } else {
                 TextToken::Secondary
             });
-            cx.set_style(label_node, label_style);
+            apply_style(cx, label_node, label_style);
             tabs.push((tab, *id));
         }
         let tab_new = icon_only_button(cx, tab_bar, Icon::Plus, "新建连接").root;
@@ -856,27 +876,14 @@ impl Root {
         );
         let mut image_style = Style::default();
         image_style.layout.flex_grow = 1.0;
-        cx.set_style(image, image_style);
+        apply_style(cx, image, image_style);
 
-        let capture = cx.create_child(
-            root,
-            NodeData::TextInput {
-                initial: "".into(),
-                placeholder: "".into(),
-                font: FontSpec::default(),
-                multiline: false,
-                secure: false,
-                placeholder_color: None,
-                selection_color: None,
-                passive: true,
-                ime,
-            },
-        );
+        let capture = cx.create_child(root, capture_data(ime));
         let mut capture_style = Style::default();
         capture_style.layout.position = PositionType::Absolute;
         capture_style.layout.inset = Edges::new(TERM_TAB_HEIGHT, 0.0, 0.0, 0.0);
         capture_style.visual.background = Color::TRANSPARENT;
-        cx.set_style(capture, capture_style);
+        apply_style(cx, capture, capture_style);
 
         TerminalSurface {
             root,
@@ -894,15 +901,15 @@ impl Root {
         }
     }
 
-    fn build_sftp_sidebar(&mut self, cx: &mut Ctx<'_>, parent: NodeId) {
+    fn build_sftp_sidebar(&mut self, cx: &mut Ctx<'_>, parent: Element) {
         let col = cx.create_child(parent, NodeData::Div);
         let mut style = Style::default();
-        style.layout.direction = zzzui::dom::FlexDirection::Column;
+        style.layout.direction = weaveui::dom::FlexDirection::Column;
         style.layout.flex_grow = 1.0;
         style.layout.gap = Size::new(0.0, 6.0);
-        cx.set_style(col, style);
+        apply_style(cx, col, style);
 
-        zzzui::widget::Text::build(
+        weaveui::widget::Text::build(
             cx,
             col,
             "SFTP",
@@ -922,7 +929,7 @@ impl Root {
         let upload = Button::build(cx, actions.root, "上传").root;
         let download = Button::build(cx, actions.root, "下载").root;
         let close = Button::build(cx, actions.root, "关闭").root;
-        let notice = zzzui::widget::Text::build(
+        let notice = weaveui::widget::Text::build(
             cx,
             col,
             "",
@@ -978,16 +985,16 @@ impl Root {
         for (index, entry) in state.entries.iter().enumerate().take(100) {
             let row = cx.create_child(scroll, NodeData::Div);
             let mut style = Style::default();
-            style.layout.direction = zzzui::dom::FlexDirection::Row;
-            style.layout.align_items = zzzui::dom::AlignItems::Center;
+            style.layout.direction = weaveui::dom::FlexDirection::Row;
+            style.layout.align_items = weaveui::dom::AlignItems::Center;
             style.layout.height = Length::px(22.0);
             style.layout.padding = Edges::new(0.0, 6.0, 0.0, 6.0);
-            style.visual.cursor = zzzui::dom::Cursor::Pointer;
+            style.visual.cursor = weaveui::dom::Cursor::Pointer;
             if state.selected == Some(index) {
                 style.visual.background = cx.theme().brand(Shade::Base);
                 style.visual.color = Color::WHITE;
             }
-            cx.set_style(row, style);
+            apply_style(cx, row, style);
             let text = if index == 0 {
                 "..".to_owned()
             } else {
@@ -998,7 +1005,7 @@ impl Root {
                 };
                 format!("{}{}", entry.name, suffix)
             };
-            let label = zzzui::widget::Text::build(
+            let label = weaveui::widget::Text::build(
                 cx,
                 row,
                 text,
@@ -1010,7 +1017,7 @@ impl Root {
             let mut label_style = Style::default();
             label_style.visual.inherit_color = true;
             label_style.visual.pointer_events = PointerEvents::None;
-            cx.set_style(label.root, label_style);
+            apply_style(cx, label.root, label_style);
             sftp.rows.push(row);
         }
     }
@@ -1024,7 +1031,7 @@ impl Root {
                 .mask(Color::rgba(0x80, 0x80, 0x80, 130))
                 .fit_content(),
         );
-        cx.set_style(handle.root, panel_style(cx, true));
+        apply_style(cx, handle.root, panel_style(cx, true));
         let tabs = Tabs::build(
             cx,
             handle.root,
@@ -1032,28 +1039,18 @@ impl Root {
             self.tab,
             TabsTheme::Normal,
         );
-        let mut tabs_style = cx
-            .node(tabs.root)
-            .map(|node| node.style().clone())
-            .unwrap_or_default();
-        tabs_style.layout.width = Length::px(488.0);
-        cx.set_style(tabs.root, tabs_style);
+        cx.edit_layout(tabs.root, |layout| layout.width = Length::px(488.0));
 
         let body = cx.create_child(handle.root, NodeData::Div);
         let mut body_style = Style::default();
-        body_style.layout.direction = zzzui::dom::FlexDirection::Column;
+        body_style.layout.direction = weaveui::dom::FlexDirection::Column;
         body_style.layout.width = Length::px(488.0);
         body_style.layout.padding = Edges::new(12.0, 0.0, 4.0, 0.0);
         body_style.layout.gap = Size::new(0.0, 10.0);
-        cx.set_style(body, body_style);
+        apply_style(cx, body, body_style);
 
         let actions = Row::build(cx, handle.root, 8.0).with_justify(cx, JustifyContent::End);
-        let mut actions_style = cx
-            .node(actions.root)
-            .map(|node| node.style().clone())
-            .unwrap_or_default();
-        actions_style.layout.width = Length::px(488.0);
-        cx.set_style(actions.root, actions_style);
+        cx.edit_layout(actions.root, |layout| layout.width = Length::px(488.0));
         let cancel = Button::build(cx, actions.root, "取消");
         let save = Button::build(cx, actions.root, "保存连接");
         let connect = Button::build(cx, actions.root, "连接");
@@ -1106,11 +1103,11 @@ impl Root {
             dialog.shell = Some(menu);
             dialog.fields = Some(DialogFields {
                 name,
-                host: NodeId::default(),
-                port: NodeId::default(),
-                user: NodeId::default(),
-                password: NodeId::default(),
-                identity: NodeId::default(),
+                host: Element::default(),
+                port: Element::default(),
+                user: Element::default(),
+                password: Element::default(),
+                identity: Element::default(),
             });
         } else {
             let (host_row, host) = field_row(cx, body, "主机", &self.host, false);
@@ -1132,7 +1129,7 @@ impl Root {
         }
         let shared = self.shared.lock().expect("shared lock");
         if shared.screen == Screen::Failed && !shared.label.is_empty() {
-            let reason = zzzui::widget::Text::build(
+            let reason = weaveui::widget::Text::build(
                 cx,
                 body,
                 shared.label.clone(),
@@ -1145,7 +1142,7 @@ impl Root {
             reason_style.layout.width = Length::px(360.0);
             reason_style.visual.color = Color::rgb(0xd5, 0x49, 0x49);
             reason_style.visual.text_align = TextAlign::Center;
-            cx.set_style(reason.root, reason_style);
+            apply_style(cx, reason.root, reason_style);
             self.dialog
                 .as_mut()
                 .expect("对话框存在")
@@ -1161,7 +1158,7 @@ impl Root {
         }
     }
 
-    fn sftp_click(&mut self, node: NodeId) -> bool {
+    fn sftp_click(&mut self, node: Element) -> bool {
         let Some(sftp) = &self.sftp else {
             return false;
         };
@@ -1232,39 +1229,39 @@ impl Root {
     }
 }
 
-fn toolbar_separator(cx: &mut Ctx<'_>, parent: NodeId) -> NodeId {
+fn toolbar_separator(cx: &mut Ctx<'_>, parent: Element) -> Element {
     let separator = cx.create_child(parent, NodeData::Div);
     let mut style = Style::default();
     style.layout.width = Length::px(1.0);
     style.layout.height = Length::px(18.0);
     style.layout.margin = Edges::new(4.0, 0.0, 4.0, 0.0);
     style.visual.background = cx.theme().border(BorderToken::Level2);
-    cx.set_style(separator, style);
+    apply_style(cx, separator, style);
     separator
 }
 
-fn icon_only_button(cx: &mut Ctx<'_>, parent: NodeId, icon: Icon, tooltip: &str) -> Button {
+fn icon_only_button(cx: &mut Ctx<'_>, parent: Element, icon: Icon, tooltip: &str) -> Button {
     let mut button = Button::build(cx, parent, "");
     button.set_variant(cx, ButtonVariant::Icon);
     let glyph = cx.create_child(button.root, NodeData::Icon { icon, size: 16.0 });
     let mut glyph_style = Style::default();
     glyph_style.visual.inherit_color = true;
     glyph_style.visual.pointer_events = PointerEvents::None;
-    cx.set_style(glyph, glyph_style);
+    apply_style(cx, glyph, glyph_style);
     cx.insert_before(button.root, glyph, Some(button.label));
     cx.set_tooltip(button.root, Some(Arc::from(tooltip)));
     button
 }
 
-impl Widget for Root {
-    fn build(&mut self, cx: &mut Ctx<'_>) -> NodeId {
+impl Component for Root {
+    fn build(&mut self, cx: &mut Ctx<'_>) -> Element {
         let mut root_style = Style::default();
-        root_style.layout.direction = zzzui::dom::FlexDirection::Column;
+        root_style.layout.direction = weaveui::dom::FlexDirection::Column;
         root_style.layout.width = Length::px(self.shared.lock().map(|s| s.width).unwrap_or(800.0));
         root_style.layout.height =
             Length::px(self.shared.lock().map(|s| s.height).unwrap_or(600.0));
         let root = cx.create(NodeData::Div);
-        cx.set_style(root, root_style);
+        apply_style(cx, root, root_style);
         self.root = root;
 
         self.menu_bar = Some(MenuBar::build(cx, root, MENUBAR_HEIGHT, MENUS));
@@ -1272,9 +1269,9 @@ impl Widget for Root {
 
         self.body = cx.create_child(root, NodeData::Div);
         let mut body_style = Style::default();
-        body_style.layout.direction = zzzui::dom::FlexDirection::Row;
+        body_style.layout.direction = weaveui::dom::FlexDirection::Row;
         body_style.layout.flex_grow = 1.0;
-        cx.set_style(self.body, body_style);
+        apply_style(cx, self.body, body_style);
 
         self.command_ui = Some(self.build_command_bar(cx, root));
 
@@ -1283,8 +1280,8 @@ impl Widget for Root {
         status_style.layout.height = Length::px(STATUS_HEIGHT);
         status_style.layout.padding = Edges::new(5.0, 8.0, 0.0, 8.0);
         status_style.visual.background = cx.theme().bg(BgToken::SecondaryContainer);
-        cx.set_style(status_bar, status_style);
-        self.status = zzzui::widget::Text::build(
+        apply_style(cx, status_bar, status_style);
+        self.status = weaveui::widget::Text::build(
             cx,
             status_bar,
             "",
@@ -1296,14 +1293,14 @@ impl Widget for Root {
         .root;
         let mut status_text_style = Style::default();
         status_text_style.visual.color = cx.theme().text(TextToken::Primary);
-        cx.set_style(self.status, status_text_style);
+        apply_style(cx, self.status, status_text_style);
 
         self.rebuild_body(cx);
         self.open_dialog(cx);
         root
     }
 
-    fn on_event(&mut self, event: &UiEvent, cx: &mut Ctx<'_>) -> EventFlow {
+    fn on(&mut self, event: &UiEvent, cx: &mut Ctx<'_>) -> EventFlow {
         if let UiEventKind::PointerDown {
             button: PointerButton::Primary,
             ..
@@ -1364,15 +1361,15 @@ impl Widget for Root {
                 sftp.hovered = next;
                 for row in &sftp.rows {
                     let mut style = Style::default();
-                    style.layout.direction = zzzui::dom::FlexDirection::Row;
-                    style.layout.align_items = zzzui::dom::AlignItems::Center;
+                    style.layout.direction = weaveui::dom::FlexDirection::Row;
+                    style.layout.align_items = weaveui::dom::AlignItems::Center;
                     style.layout.height = Length::px(22.0);
                     style.layout.padding = Edges::new(0.0, 6.0, 0.0, 6.0);
-                    style.visual.cursor = zzzui::dom::Cursor::Pointer;
+                    style.visual.cursor = weaveui::dom::Cursor::Pointer;
                     if sftp.hovered == Some(*row) {
                         style.visual.background = cx.theme().bg(BgToken::ContainerHover);
                     }
-                    cx.set_style(*row, style);
+                    apply_style(cx, *row, style);
                 }
                 return EventFlow::Handled;
             }
@@ -1399,7 +1396,7 @@ impl Widget for Root {
         }
     }
 
-    fn on_command(&mut self, command: &RawCommand, cx: &mut Ctx<'_>) -> bool {
+    fn command(&mut self, command: &RawCommand, cx: &mut Ctx<'_>) -> bool {
         if let RawCommand::Timer { tag, .. } = command
             && *tag == TIMER_RELAYOUT
         {
@@ -1619,7 +1616,7 @@ impl Widget for Root {
             }
         }
         if let Some(dialog) = &mut self.dialog {
-            match dialog.on_command(command, cx) {
+            match dialog.command(command, cx) {
                 MenuItemAction::Selected(index) => {
                     self.shell = index;
                     if let Some(shell) = &mut dialog.shell {
@@ -1861,13 +1858,8 @@ impl Widget for Root {
         self.last_tab_label = label.clone();
         if ime != self.last_ime {
             self.last_ime = ime;
-            if let Some(surface) = self.terminal_surface.as_ref()
-                && let Some(mut data) = cx.node(surface.capture).map(|node| node.data().clone())
-            {
-                if let NodeData::TextInput { ime: slot, .. } = &mut data {
-                    *slot = ime;
-                }
-                cx.set_data(surface.capture, data);
+            if let Some(surface) = self.terminal_surface.as_ref() {
+                cx.set_data(surface.capture, capture_data(ime));
             }
         }
         if dialog_open && self.dialog.is_none() {
@@ -1889,8 +1881,8 @@ impl Widget for Root {
             return;
         };
         let size = cx
-            .node(surface.image)
-            .map(|node| node.layout().size)
+            .bounds(surface.image)
+            .map(|rect| Size::new(rect.width(), rect.height()))
             .unwrap_or_else(|| Size::new(0.0, 0.0));
         if size.width < 1.0 || size.height < 1.0 {
             // `tick` 先于布局：首帧 / 刚重建时还没有可用矩形，补一帧再画。
@@ -1968,7 +1960,7 @@ impl Widget for Root {
 }
 
 impl DialogUi {
-    fn on_command(&mut self, command: &RawCommand, cx: &mut Ctx<'_>) -> MenuItemAction {
+    fn command(&mut self, command: &RawCommand, cx: &mut Ctx<'_>) -> MenuItemAction {
         match self.shell.as_mut() {
             Some(shell) => shell.on_command(command, cx),
             None => MenuItemAction::Ignored,
@@ -1978,7 +1970,7 @@ impl DialogUi {
 
 fn panel_style(cx: &Ctx<'_>, modal: bool) -> Style {
     let mut style = Style::default();
-    style.layout.direction = zzzui::dom::FlexDirection::Column;
+    style.layout.direction = weaveui::dom::FlexDirection::Column;
     style.layout.align_items = AlignItems::Start;
     style.layout.width = Length::px(520.0);
     style.layout.padding = Edges::all(16.0);
@@ -1994,17 +1986,17 @@ fn panel_style(cx: &Ctx<'_>, modal: bool) -> Style {
 
 fn field_row(
     cx: &mut Ctx<'_>,
-    parent: NodeId,
+    parent: Element,
     label: &str,
     value: &str,
     secure: bool,
-) -> (NodeId, NodeId) {
+) -> (Element, Element) {
     let row = Row::build(cx, parent, 8.0);
-    let label_node = zzzui::widget::Text::build(cx, row.root, label, FontSpec::default()).root;
+    let label_node = weaveui::widget::Text::build(cx, row.root, label, FontSpec::default()).root;
     let mut label_style = Style::default();
     label_style.layout.width = Length::px(64.0);
     label_style.visual.text_align = TextAlign::Center;
-    cx.set_style(label_node, label_style);
+    apply_style(cx, label_node, label_style);
     // 用控件构造而不是裸 NodeData::TextInput：控件带高度/内边距/边框/焦点环，
     // 裸节点只设宽度时高度是 Auto，画面上等于没有输入框。
     let mut field = TextField::build(cx, row.root, "");

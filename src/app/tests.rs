@@ -2,10 +2,10 @@
 
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
-use zzzui::dom::{Dom, ImageFit, NodeData, NodeId};
-use zzzui::id::WidgetId;
-use zzzui::runtime::{NoHost, Runtime};
-use zzzui::widget::UiTheme;
+use weaveui::dom::{Dom, Element, ImageFit, NodeData};
+use weaveui::id::WidgetId;
+use weaveui::runtime::{NoHost, Runtime};
+use weaveui::widget::UiTheme;
 
 use super::*;
 
@@ -61,21 +61,21 @@ fn runtime_with(screen: Screen, status: &str, dialog: bool) -> (Runtime, WidgetI
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(320, 240);
     runtime.ui_mut().set_theme(UiTheme::light());
-    let id = runtime.mount_widget(Root::new(shared, actions)).id;
+    let id = runtime.mount(Root::new(shared, actions)).id;
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
     (runtime, id)
 }
 
-fn walk(store: &Dom, id: NodeId, out: &mut Vec<NodeId>) {
+fn walk(store: &Dom, id: Element, out: &mut Vec<Element>) {
     out.push(id);
     for child in store.children(id) {
         walk(store, *child, out);
     }
 }
 
-fn has_passive(store: &Dom, id: NodeId) -> bool {
+fn has_passive(store: &Dom, id: Element) -> bool {
     let mut nodes = Vec::new();
     walk(store, id, &mut nodes);
     nodes.iter().any(|node| {
@@ -86,7 +86,7 @@ fn has_passive(store: &Dom, id: NodeId) -> bool {
     })
 }
 
-fn find_text_node(store: &Dom, id: NodeId, needle: &str) -> Option<NodeId> {
+fn find_text_node(store: &Dom, id: Element, needle: &str) -> Option<Element> {
     if matches!(
         store.get(id).map(|node| node.data()),
         Some(NodeData::Text { content, .. }) if content.contains(needle)
@@ -99,7 +99,7 @@ fn find_text_node(store: &Dom, id: NodeId, needle: &str) -> Option<NodeId> {
         .find_map(|child| find_text_node(store, *child, needle))
 }
 
-fn parent_of(store: &Dom, root: NodeId, target: NodeId) -> Option<NodeId> {
+fn parent_of(store: &Dom, root: Element, target: Element) -> Option<Element> {
     if store.children(root).contains(&target) {
         return Some(root);
     }
@@ -109,7 +109,7 @@ fn parent_of(store: &Dom, root: NodeId, target: NodeId) -> Option<NodeId> {
         .find_map(|child| parent_of(store, *child, target))
 }
 
-fn has_terminal_image(store: &Dom, id: NodeId) -> bool {
+fn has_terminal_image(store: &Dom, id: Element) -> bool {
     let mut nodes = Vec::new();
     walk(store, id, &mut nodes);
     nodes.iter().any(|node| {
@@ -124,7 +124,7 @@ fn has_terminal_image(store: &Dom, id: NodeId) -> bool {
     })
 }
 
-fn has_text(store: &Dom, id: NodeId, needle: &str) -> bool {
+fn has_text(store: &Dom, id: Element, needle: &str) -> bool {
     let mut nodes = Vec::new();
     walk(store, id, &mut nodes);
     nodes
@@ -293,7 +293,7 @@ fn terminal_tab_bar_shows_every_session() {
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount_widget(Root::new(shared, actions));
+    runtime.mount(Root::new(shared, actions));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -342,7 +342,7 @@ fn sftp_sidebar_declares_browsing_and_transfer_controls() {
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(320, 240);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount_widget(Root::new(shared, actions));
+    runtime.mount(Root::new(shared, actions));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
 
@@ -384,7 +384,7 @@ fn terminal_probe_png() {
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount_widget(Root::new(shared, actions));
+    runtime.mount(Root::new(shared, actions));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -412,7 +412,7 @@ fn dialog_probe_png() {
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount_widget(Root::new(shared, actions));
+    runtime.mount(Root::new(shared, actions));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
 
@@ -432,7 +432,7 @@ fn dialog_probe_png() {
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount_widget(Root::new(shared, actions));
+    runtime.mount(Root::new(shared, actions));
     runtime.run_frame(&mut host, 0.016);
     let out = dir.join("menu_bar_probe.png");
     std::fs::write(&out, runtime.frame().to_png()).expect("写 PNG");

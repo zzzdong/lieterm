@@ -1722,7 +1722,7 @@ dependencies = [
  "russh",
  "russh-sftp",
  "tokio",
- "zzzui",
+ "weaveui",
 ]
 
 [[package]]
@@ -3983,6 +3983,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "weaveui"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8051fb4087fbf58b6918deac4979f9634983c92e5dfad36fe6975443d1f9544a"
+dependencies = [
+ "arboard",
+ "kurbo",
+ "parley",
+ "png",
+ "slotmap",
+ "softbuffer",
+ "vello_cpu",
+ "winit",
+]
+
+[[package]]
 name = "web-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4535,18 +4551,3 @@ name = "zlib-rs"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
-
-[[package]]
-name = "zzzui"
-version = "0.0.1"
-dependencies = [
- "arboard",
- "kurbo",
- "parley",
- "png",
- "slotmap",
- "smallvec",
- "softbuffer",
- "vello_cpu",
- "winit",
-]

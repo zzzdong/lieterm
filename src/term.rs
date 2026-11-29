@@ -1,8 +1,8 @@
-//! alacritty_terminal 内核 + zzzui 光栅化：终端网格 → 一张 RGBA 位图。
+//! alacritty_terminal 内核 + weaveui 光栅化：终端网格 → 一张 RGBA 位图。
 //!
-//! 不走 zzzui 的 Widget 声明树逐格绘制（那样拿不到单元格背景色），而是自己拼一帧
-//! `render::Scene`，用 zzzui 的 VelloPixmapRenderer 光栅化，再交给
-//! `Runtime::set_background_image` 按 1:1 铺底。字体、颜色、场景 IR 全部复用 zzzui，
+//! 不走 weaveui 的 Component 声明树逐格绘制（那样拿不到单元格背景色），而是自己拼一帧
+//! `render::Scene`，用 weaveui 的 VelloPixmapRenderer 光栅化，再交给
+//! `Runtime::set_background_image` 按 1:1 铺底。字体、颜色、场景 IR 全部复用 weaveui，
 //! 自有代码只负责终端语义。
 
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use alacritty_terminal::{
     term::{Config as TermConfig, Term, cell::Flags},
     vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Processor, Rgb},
 };
-use zzzui::{
+use weaveui::{
     dom::ImageData,
     geom::{Color, Point, rect},
     render::{Element, FillStrokeStyle, Scene, SceneNode, VelloPixmapRenderer},
@@ -53,7 +53,7 @@ pub fn init_font() -> (String, f64) {
     let mut family = "monospace".to_owned();
     for path in candidates {
         if std::path::Path::new(path).exists() {
-            let source = zzzui::text::FontSource::Path(std::path::PathBuf::from(path));
+            let source = weaveui::text::FontSource::Path(std::path::PathBuf::from(path));
             if register_font_generic(source, Some("Lieterm Mono"), Some(GenericFamily::Monospace))
                 .is_ok()
             {
@@ -118,7 +118,7 @@ impl Terminal {
         Self {
             term,
             parser: Processor::new(),
-            renderer: VelloPixmapRenderer::new(1, 1).with_background(zzzui::geom::Color::rgb(
+            renderer: VelloPixmapRenderer::new(1, 1).with_background(weaveui::geom::Color::rgb(
                 DEFAULT_BG[0],
                 DEFAULT_BG[1],
                 DEFAULT_BG[2],

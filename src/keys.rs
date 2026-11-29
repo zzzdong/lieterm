@@ -1,6 +1,6 @@
 //! 键名 → xterm 控制序列。
 //!
-//! zzzui 只给逻辑键名、可打印文本和三个修饰位；终端侧把它编码成 SSH 通道里的字节。
+//! weaveui 只给逻辑键名、可打印文本和三个修饰位；终端侧把它编码成 SSH 通道里的字节。
 //! 方向键等功能键在有修饰键时走 CSI `1;{mod}` 形式，无修饰时走等价短序列。
 
 fn modifier_param(shift: bool, alt: bool, ctrl: bool) -> u8 {

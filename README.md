@@ -1,6 +1,6 @@
 # lieterm
 
-基于本地 `../zzzui` 实验性 UI 库的 PuTTY 式 SSH 终端。终端仿真用 `alacritty_terminal` 0.26，SSH 客户端用 `russh` 0.65.2，宿主密钥/认证均在独立的 tokio 运行时里处理，UI 线程只负责渲染与事件转发。
+基于 `weaveui` 0.0.1 的 PuTTY 式 SSH 终端。终端仿真用 `alacritty_terminal` 0.26，SSH 客户端用 `russh` 0.65.2，宿主密钥/认证均在独立的 tokio 运行时里处理，UI 线程只负责渲染与事件转发。
 
 ## 运行
 
@@ -56,14 +56,14 @@ cargo run --release
 
 ## 结构
 
-- `src/term.rs`：`alacritty_terminal::Term` + `vte::ansi::Processor`，把可见单元格拼成 zzzui `Scene`，用 `VelloPixmapRenderer` 光栅化成 RGBA 位图（`Pixmap::into_pixels` 零拷贝取出）。
+- `src/term.rs`：`alacritty_terminal::Term` + `vte::ansi::Processor`，把可见单元格拼成 weaveui `Scene`，用 `VelloPixmapRenderer` 光栅化成 RGBA 位图（`Pixmap::into_pixels` 零拷贝取出）。
 - `src/keys.rs`：逻辑键名 → xterm 转义序列（方向键、功能键、Ctrl/Alt/Shift 修饰、IME）。
 - `src/ssh.rs`：russh 连接、known_hosts 校验、私钥/密码/键盘交互认证、PTY、shell、双向数据中继。
 - `src/known_hosts.rs` / `src/ssh_config.rs`：OpenSSH `known_hosts` 与精简 `~/.ssh/config` 解析。
 - `src/sftp.rs`：`russh-sftp` 子系统、目录列表 / 上传 / 下载任务；复用 `ssh::connect_authenticated`。
 - `src/app.rs`：事件泵与窗口状态；只把视口 / 缩放 / 终端数据写进 `Shared` 并标记脏，
   不再自己算终端矩形、不再铺整窗底图。
-- `src/ui.rs`：唯一的自定义 `Widget`（`Root`）。终端是布局内的一个画面：
+- `src/ui.rs`：唯一的自定义 `Component`（`Root`）。终端是布局内的一个画面：
   `NodeData::Image`（`ImageFit::Fill`）显示光栅化结果，绝对定位的 passive `TextInput`
   覆盖其上只借焦点与键盘；尺寸、DPI、滚动条位置全部由 DOM/layout 决定。
 
@@ -94,19 +94,19 @@ cargo run --release
 - 快捷命令行的“发送”把文本加 `\r` 写入会话输入通道；宏按钮发送 `clear` / `date` / `help`。
   未连接时这些按钮无副作用。
 
-## 依赖的 zzzui 能力
+## 迁移后的 weaveui API
 
-全部是 `../zzzui` 的公开 API，不再有本地补丁：
+全部来自 crates.io 上 weaveui 0.0.1 的公开 API，无本地补丁：
 
 1. `NodeData::TextInput { passive: true, .. }`：只借焦点和键盘，不改文本、不画插入符；
    按键与滚轮以 `RawCommand::Key` / `RawCommand::Wheel` 上报。
 2. `Runtime::focus_passive()`：连接建立后把键盘交给第一个捕获面（不必自己遍历实体表）。
 3. `NodeData::Image { fit: ImageFit::Fill, .. }` + `Ctx::set_data`：终端位图是 DOM 节点，
    重画只登记该节点矩形，不再整窗 damage。
-4. `Widget::wake_in` + `RawCommand::Timer`：光标闪烁由 Widget 自己的定时器驱动，
+4. `Ctx::wake_in` + `RawCommand::Timer`：光标闪烁由 Component 自己的定时器驱动，
    精确剩余秒数、失焦即停。
 5. `WindowOpener::redraw(id)`：后台线程安全地把窗口排进重绘；真正的失效由写方上报到
-   `Shared::term_dirty`，Widget 在 `tick` 里消费。
+   `Shared::term_dirty`，Component 在 `tick` 里消费。
 
 ## 当前限制
 
@@ -118,7 +118,7 @@ cargo run --release
   `letter-spacing` 把每个 CJK 补到正好两格；窄字符段同样按列定位。parley 只负责字形与
   segment 内排版，不再决定跨段位置。像素级核对：20 个 CJK 后的 `X` 与 40 个 ASCII 后的
   `X` 落在同一列。
-- 光标闪烁由终端 Widget 的 `wake_in` 定时器驱动（0.53 s）。
+- 光标闪烁由终端 Component 的 `wake_in` 定时器驱动（0.53 s）。
 - 性能参考（release，960×640）：ASCII 满屏约 8 ms/帧，全中文满屏（32 行 × 60 字）约 21 ms/帧
   （耗时在 parley 排版与 vello 绘制字形，不在网格定位）。终端已改为节点内重绘，
   但仍是整屏 Scene 重建；脏行缓存尚未做。
