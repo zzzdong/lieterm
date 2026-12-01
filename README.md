@@ -17,6 +17,14 @@ cargo run --release
 「新建连接」「清屏」「断开」或打开 **SFTP 侧边栏**；窗口尺寸变化会自动同步远端 PTY；
 滚轮查看回滚；键盘事件按 xterm 控制序列编码后发往远端。
 
+### 字体配置
+
+- `LIETERM_FONT`：字体文件路径（注册为 `Lieterm Mono`）或系统字体家族名（如 `Consolas`）。未设置时按 Consolas → Cascadia → DejaVu Sans Mono → Menlo 顺序探测。
+- `LIETERM_FONT_SIZE`：字号，6–72，默认 14；行高按 19/14 的比例随之缩放。
+- 所有会话标签共用同一份字体配置。
+
+当前 `Cargo.toml` 使用 `weaveui = { path = "../weaveui" }`，直接跟进本地 weaveui 开发版本。
+
 ### SFTP 文件管理
 
 「会话 > SFTP 侧边栏」打开左侧目录面板（终端区域自动缩窄，关闭后恢复）：

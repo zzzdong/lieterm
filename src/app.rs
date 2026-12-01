@@ -382,8 +382,8 @@ pub struct LietermApp {
     /// 已建立认证的 SSH 连接；复制 channel 时复用。
     ssh_connections: Arc<Mutex<HashMap<SessionId, Arc<SshConnection>>>>,
     /// 新建标签复用的字体配置。
-    family: String,
-    cell_width: f64,
+    font: term::FontConfig,
+
     runtime: tokio::runtime::Handle,
     redraw: Arc<Mutex<Option<(WindowOpener, WindowId)>>>,
     focus_pending: bool,
@@ -399,8 +399,7 @@ impl LietermApp {
         runtime: tokio::runtime::Handle,
         pending_local: Option<String>,
     ) -> Self {
-        let family = terminal.family().to_owned();
-        let cell_width = terminal.cell_width();
+        let font = terminal.font().clone();
         let shared = Arc::new(Mutex::new(Shared {
             width: 800.0,
             height: 600.0,
@@ -421,8 +420,8 @@ impl LietermApp {
             sftp_actions: None,
             bridge,
             ssh_connections: Arc::new(Mutex::new(HashMap::new())),
-            family,
-            cell_width,
+            font,
+
             runtime,
             redraw,
             focus_pending: false,
@@ -451,12 +450,7 @@ impl LietermApp {
             shared.next_session_id += 1;
             (
                 id,
-                Arc::new(Mutex::new(Terminal::new(
-                    80,
-                    24,
-                    self.family.clone(),
-                    self.cell_width,
-                ))),
+                Arc::new(Mutex::new(Terminal::new(80, 24, self.font.clone()))),
             )
         };
         let input: InputSlot = Arc::new(Mutex::new(None));
@@ -877,7 +871,7 @@ impl AppHandler for LietermApp {
                     return;
                 }
                 UiAction::Scroll { session, delta } => {
-                    let lines = (-(delta / term::CELL_HEIGHT)).round() as i32;
+                    let lines = (-(delta / self.font.cell_height)).round() as i32;
                     if lines != 0 {
                         if let Ok(mut shared) = self.shared.lock()
                             && let Some(target) =

@@ -23,9 +23,17 @@ use weaveui::{
     },
 };
 
-pub const FONT_SIZE: f64 = 14.0;
-pub const CELL_HEIGHT: f64 = 19.0;
-pub const STATUS_HEIGHT: f64 = 26.0;
+pub const DEFAULT_FONT_SIZE: f64 = 14.0;
+pub const DEFAULT_CELL_HEIGHT: f64 = 19.0;
+
+/// 终端字体配置：所有会话共用，`LIETERM_FONT` / `LIETERM_FONT_SIZE` 可覆盖。
+#[derive(Clone, Debug)]
+pub struct FontConfig {
+    pub family: String,
+    pub cell_width: f64,
+    pub font_size: f64,
+    pub cell_height: f64,
+}
 
 const DEFAULT_BG: [u8; 3] = [0x1c, 0x1c, 0x1c];
 const DEFAULT_FG: [u8; 3] = [0xcc, 0xcc, 0xcc];
@@ -46,35 +54,74 @@ struct CellView {
 }
 
 /// 注册等宽字体并测量一个字符单元的宽高。
-pub fn init_font() -> (String, f64) {
-    let candidates = [
-        "C:/Windows/Fonts/consola.ttf",
-        "C:/Windows/Fonts/cascadia.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/System/Library/Fonts/Menlo.ttc",
-    ];
-    let mut family = "monospace".to_owned();
-    for path in candidates {
-        if std::path::Path::new(path).exists() {
-            let source = weaveui::text::FontSource::Path(std::path::PathBuf::from(path));
-            if register_font_generic(source, Some("Lieterm Mono"), Some(GenericFamily::Monospace))
-                .is_ok()
-            {
-                family = "Lieterm Mono".to_owned();
-                break;
+pub fn init_font() -> FontConfig {
+    let font_size = std::env::var("LIETERM_FONT_SIZE")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|size| size.is_finite() && *size >= 6.0 && *size <= 72.0)
+        .unwrap_or(DEFAULT_FONT_SIZE);
+    let cell_height = font_size * (DEFAULT_CELL_HEIGHT / DEFAULT_FONT_SIZE);
+
+    // LIETERM_FONT 可以是字体文件路径（注册为 Lieterm Mono），也可以是系统字体家族名。
+    let family = match std::env::var("LIETERM_FONT") {
+        Ok(value) if !value.trim().is_empty() => {
+            let value = value.trim();
+            let path = std::path::PathBuf::from(value);
+            if path.exists() {
+                let source = weaveui::text::FontSource::Path(path);
+                match register_font_generic(
+                    source,
+                    Some("Lieterm Mono"),
+                    Some(GenericFamily::Monospace),
+                ) {
+                    Ok(()) => "Lieterm Mono".to_owned(),
+                    Err(_) => value.to_owned(),
+                }
+            } else {
+                value.to_owned()
             }
         }
-    }
+        _ => {
+            let mut family = "monospace".to_owned();
+            for candidate in [
+                "C:/Windows/Fonts/consola.ttf",
+                "C:/Windows/Fonts/cascadia.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                "/System/Library/Fonts/Menlo.ttc",
+            ] {
+                if std::path::Path::new(candidate).exists() {
+                    let source =
+                        weaveui::text::FontSource::Path(std::path::PathBuf::from(candidate));
+                    if register_font_generic(
+                        source,
+                        Some("Lieterm Mono"),
+                        Some(GenericFamily::Monospace),
+                    )
+                    .is_ok()
+                    {
+                        family = "Lieterm Mono".to_owned();
+                        break;
+                    }
+                }
+            }
+            family
+        }
+    };
 
     let style =
-        TextStyle::new(Color::WHITE, FONT_SIZE, family.clone()).with_line_height(CELL_HEIGHT);
+        TextStyle::new(Color::WHITE, font_size, family.clone()).with_line_height(cell_height);
     let sample = "M".repeat(64);
     let measured = measure_text(&[RichSpan::new(sample, style)], None);
     let mut cell_width = measured.size.width / 64.0;
     if !cell_width.is_finite() || cell_width <= 0.0 {
-        cell_width = FONT_SIZE * 0.6;
+        cell_width = font_size * 0.6;
     }
-    (family, cell_width)
+    FontConfig {
+        family,
+        cell_width,
+        font_size,
+        cell_height,
+    }
 }
 
 /// 终端事件监听：当前只关心远程设置的标题（OSC 0 / 2）。
@@ -97,8 +144,8 @@ pub struct Terminal {
     term: Term<TitleListener>,
     parser: Processor,
     renderer: VelloPixmapRenderer,
-    family: String,
-    cell_width: f64,
+    font: FontConfig,
+
     cols: usize,
     rows: usize,
     image: Option<ImageData>,
@@ -110,7 +157,7 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    pub fn new(cols: usize, rows: usize, family: String, cell_width: f64) -> Self {
+    pub fn new(cols: usize, rows: usize, font: FontConfig) -> Self {
         let size = TermSize { cols, rows };
         let title = Arc::new(Mutex::new(None));
         let term = Term::new(
@@ -131,8 +178,8 @@ impl Terminal {
                 DEFAULT_BG[1],
                 DEFAULT_BG[2],
             )),
-            family,
-            cell_width,
+            font,
+
             cols,
             rows,
             image: None,
@@ -141,6 +188,14 @@ impl Terminal {
             cursor_visible: true,
             received: 0,
         }
+    }
+
+    pub fn font(&self) -> &FontConfig {
+        &self.font
+    }
+
+    pub fn cell_height(&self) -> f64 {
+        self.font.cell_height
     }
 
     pub fn cols(&self) -> usize {
@@ -152,11 +207,7 @@ impl Terminal {
     }
 
     pub fn cell_width(&self) -> f64 {
-        self.cell_width
-    }
-
-    pub fn family(&self) -> &str {
-        &self.family
+        self.font.cell_width
     }
 
     /// 远程标题（OSC 0/2）；没有设置过时回退到 `lieterm`。
@@ -225,13 +276,13 @@ impl Terminal {
     ) {
         let px_width = px_width.max(1);
         let px_height = px_height.max(1);
-        let cw = (self.cell_width * scale).max(1.0);
-        let ch = (CELL_HEIGHT * scale).max(1.0);
-        let font_size = FONT_SIZE * scale;
+        let cw = (self.font.cell_width * scale).max(1.0);
+        let ch = (self.font.cell_height * scale).max(1.0);
+        let font_size = self.font.font_size * scale;
         let base = TextStyle::new(
             Color::rgb(DEFAULT_FG[0], DEFAULT_FG[1], DEFAULT_FG[2]),
             font_size,
-            self.family.clone(),
+            self.font.family.clone(),
         )
         .with_line_height(ch)
         .with_baseline(TextBaseline::Top);
@@ -514,6 +565,15 @@ fn indexed_color(index: u8) -> [u8; 3] {
 mod tests {
     use super::*;
 
+    fn test_font(cell_width: f64) -> FontConfig {
+        FontConfig {
+            family: "monospace".to_owned(),
+            cell_width,
+            font_size: DEFAULT_FONT_SIZE,
+            cell_height: DEFAULT_CELL_HEIGHT,
+        }
+    }
+
     #[test]
     fn ansi_palette_is_stable() {
         assert_eq!(
@@ -532,7 +592,16 @@ mod tests {
 
     #[test]
     fn scrollback_is_bounded() {
-        let mut term = Terminal::new(20, 5, "monospace".to_owned(), 8.0);
+        let mut term = Terminal::new(
+            20,
+            5,
+            FontConfig {
+                family: "monospace".to_owned(),
+                cell_width: 8.0,
+                font_size: DEFAULT_FONT_SIZE,
+                cell_height: DEFAULT_CELL_HEIGHT,
+            },
+        );
         let mut bytes = Vec::new();
         for index in 0..(SCROLLBACK_LINES + 500) {
             bytes.extend_from_slice(format!("line {index}\r\n").as_bytes());
@@ -548,7 +617,7 @@ mod tests {
 
     #[test]
     fn row_buffer_capacity_is_reused() {
-        let mut term = Terminal::new(80, 24, "monospace".to_owned(), 8.0);
+        let mut term = Terminal::new(80, 24, test_font(8.0));
         term.render(960, 640, 1.0, 0.0, 0.0);
         let capacity: usize = term.row_buffer.iter().map(Vec::capacity).sum();
         assert!(capacity > 0, "行缓冲已分配");
@@ -559,8 +628,8 @@ mod tests {
 
     #[test]
     fn terminal_advances_vte_bytes() {
-        let (family, cw) = ("monospace".to_owned(), 8.0);
-        let mut term = Terminal::new(20, 5, family, cw);
+        let cw = 8.0;
+        let mut term = Terminal::new(20, 5, test_font(cw));
         term.advance(b"\x1b[1;32mgreen\x1b[0m plain\r\nworld\x1b[41mRED\x1b[0m");
         term.render(800, 400, 1.0, 0.0, 0.0);
         let image = term.image().expect("渲染出位图");

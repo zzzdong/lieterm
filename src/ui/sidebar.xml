@@ -1,0 +1,36 @@
+<Column id="sidebar" width="260" padding="8" gap="6"
+        bg="@bg-color-secondarycontainer">
+  <Tabs id="sidebar_tabs" items="会话,SFTP" on-change="SwitchSidebarTab"/>
+  <Column id="sidebar_pages" grow="1" gap="6">
+    <Column id="session_page" grow="1" gap="6">
+      <Text id="sessions_title" text="会话"/>
+      <Div id="current_session" height="34" padding="0 8"
+           direction="row" align="center" cursor="pointer"/>
+      <Text id="saved_title" text="保存的连接（双击连接）"
+            color="@text-color-secondary"/>
+      <Column id="saved_list" gap="2"/>
+      <Button id="new_session" label="+ 新建连接" variant="outline"
+              on-click="NewSession"/>
+      <Text id="sidebar_hint"
+            text="工具栏：新建 / 断开 / 清屏 / 侧栏&#10;命令行：发送文本或触发宏"
+            color="@text-color-secondary" font="@font-body-small"/>
+    </Column>
+    <Column id="sftp_page" grow="1" gap="6" display="none">
+      <Text id="sftp_title" text="SFTP"/>
+      <TextField id="sftp_path" placeholder="远端路径" on-change="SetSftpPath"/>
+      <Row id="sftp_browse" gap="6">
+        <Button id="sftp_up" label="↑ 上级" on-click="SftpUp"/>
+        <Button id="sftp_refresh" label="刷新" on-click="SftpRefresh"/>
+        <Button id="sftp_enter" label="进入" on-click="SftpEnter"/>
+      </Row>
+      <Scroll id="sftp_list" width="244" height="220"/>
+      <TextField id="sftp_local" placeholder="本地文件" on-change="SetSftpLocal"/>
+      <Row id="sftp_transfer" gap="6">
+        <Button id="sftp_upload" label="上传" on-click="SftpUpload"/>
+        <Button id="sftp_download" label="下载" on-click="SftpDownload"/>
+        <Button id="sftp_close" label="关闭" on-click="SftpClosePanel"/>
+      </Row>
+      <Text id="sftp_notice" font="@font-body-small"/>
+    </Column>
+  </Column>
+</Column>

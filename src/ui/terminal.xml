@@ -1,0 +1,10 @@
+<Column id="terminal" grow="1" gap="0">
+  <Row id="tab_bar" height="30" align="center" padding="0 6" gap="4"
+       bg="@bg-color-secondarycontainer"
+       border="0 0 1 0" border-color="@border-level-2-color">
+    <Row id="tab_items" gap="4" align="center"/>
+    <Button id="tab_new" variant="icon" icon="plus" tooltip="新建连接"
+            on-click="NewConnection"/>
+  </Row>
+  <Terminal id="canvas" grow="1"/>
+</Column>

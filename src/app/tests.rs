@@ -13,8 +13,12 @@ fn test_terminal() -> Arc<Mutex<Terminal>> {
     Arc::new(Mutex::new(Terminal::new(
         80,
         24,
-        "monospace".to_owned(),
-        8.4,
+        term::FontConfig {
+            family: "monospace".to_owned(),
+            cell_width: 8.4,
+            font_size: term::DEFAULT_FONT_SIZE,
+            cell_height: term::DEFAULT_CELL_HEIGHT,
+        },
     )))
 }
 
@@ -99,6 +103,32 @@ fn find_text_node(store: &Dom, id: Element, needle: &str) -> Option<Element> {
         .find_map(|child| find_text_node(store, *child, needle))
 }
 
+fn find_first_text_input(store: &Dom, id: Element) -> Option<Element> {
+    if matches!(
+        store.get(id).map(|node| node.data()),
+        Some(NodeData::TextInput { .. })
+    ) {
+        return Some(id);
+    }
+    store
+        .children(id)
+        .iter()
+        .find_map(|child| find_first_text_input(store, *child))
+}
+
+fn find_exact_text_node(store: &Dom, id: Element, text: &str) -> Option<Element> {
+    if matches!(
+        store.get(id).map(|node| node.data()),
+        Some(NodeData::Text { content, .. }) if content.as_ref() == text
+    ) {
+        return Some(id);
+    }
+    store
+        .children(id)
+        .iter()
+        .find_map(|child| find_exact_text_node(store, *child, text))
+}
+
 fn parent_of(store: &Dom, root: Element, target: Element) -> Option<Element> {
     if store.children(root).contains(&target) {
         return Some(root);
@@ -107,6 +137,21 @@ fn parent_of(store: &Dom, root: Element, target: Element) -> Option<Element> {
         .children(root)
         .iter()
         .find_map(|child| parent_of(store, *child, target))
+}
+
+fn click_ssh_tab(runtime: &mut Runtime) {
+    let root = runtime.store().top_modal_root().expect("对话框浮层存在");
+    let text = find_text_node(runtime.store(), root, "SSH").expect("SSH 页签存在");
+    let tab = parent_of(runtime.store(), root, text).expect("页签行存在");
+    let center = runtime
+        .store()
+        .get(tab)
+        .expect("页签节点存在")
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(center.x, center.y);
+    runtime.pointer_up(center.x, center.y);
 }
 
 fn has_terminal_image(store: &Dom, id: Element) -> bool {
@@ -199,6 +244,42 @@ fn dialog_is_modal_and_offers_local_and_ssh_tabs() {
     assert!(has_text(runtime.store(), root, "本地终端"));
     assert!(has_text(runtime.store(), root, "SSH"));
     assert!(has_text(runtime.store(), root, "连接"));
+}
+
+#[test]
+fn dialog_groups_fields_and_hierarchizes_actions() {
+    let (mut runtime, _) = runtime_with(Screen::Idle, "", true);
+    let modal = runtime.store().overlays()[0].root;
+    for label in ["基本信息", "终端", "当前 Shell：PowerShell 7"] {
+        assert!(
+            has_text(runtime.store(), modal, label),
+            "本地页缺少 {label}"
+        );
+    }
+    let action_style = |label: &str| {
+        let text = find_exact_text_node(runtime.store(), modal, label).expect("按钮存在");
+        let button = parent_of(runtime.store(), modal, text).expect("按钮父节点存在");
+        let style = runtime.store().get(button).expect("按钮节点存在").style();
+        (style.visual.background.a, style.layout.border.top)
+    };
+    let (cancel_bg, _) = action_style("取消");
+    let (save_bg, save_border) = action_style("保存连接");
+    let (connect_bg, _) = action_style("连接");
+    assert_eq!(cancel_bg, 0u8, "取消是文字按钮，不抢主操作");
+    assert_eq!(save_bg, 0u8, "保存是描边按钮");
+    assert!(save_border > 0.0, "描边按钮必须有边框");
+    assert!(connect_bg > 0u8, "连接是主按钮");
+
+    let mut host = NoHost::default();
+    click_ssh_tab(&mut runtime);
+    runtime.run_frame(&mut host, 0.016);
+    let modal = runtime.store().overlays()[0].root;
+    for label in ["连接信息", "认证", "端口默认 22", "填写主机后即可连接"] {
+        assert!(
+            has_text(runtime.store(), modal, label),
+            "SSH 页缺少 {label}"
+        );
+    }
 }
 
 #[test]
@@ -422,6 +503,13 @@ fn dialog_probe_png() {
     std::fs::write(&out, runtime.frame().to_png()).expect("写 PNG");
     println!("wrote {}", out.display());
 
+    // 切到 SSH 页，检查分组标题、连接摘要与三个字段区。
+    click_ssh_tab(&mut runtime);
+    runtime.run_frame(&mut host, 0.016);
+    let out = dir.join("dialog_ssh_probe.png");
+    std::fs::write(&out, runtime.frame().to_png()).expect("写 PNG");
+    println!("wrote {}", out.display());
+
     // 无对话框的一帧：遮罩不覆盖菜单栏，直接看标题是否占满宽度、底色是否为深色。
     let shared = Arc::new(Mutex::new(Shared {
         width: 480.0,
@@ -437,4 +525,141 @@ fn dialog_probe_png() {
     let out = dir.join("menu_bar_probe.png");
     std::fs::write(&out, runtime.frame().to_png()).expect("写 PNG");
     println!("wrote {}", out.display());
+}
+
+#[test]
+fn wheel_uses_the_vertical_axis_of_the_weaveui_command() {
+    let mut shared = Shared {
+        screen: Screen::Session,
+        width: 320.0,
+        height: 240.0,
+        dialog_open: false,
+        ..Shared::default()
+    };
+    seed_session(&mut shared, Screen::Session, "term");
+    let (actions, rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(320, 240);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::new(Arc::new(Mutex::new(shared)), actions));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+    assert!(
+        has_passive(runtime.store(), runtime.store().root()),
+        "终端画面应有被动捕获节点"
+    );
+    assert!(runtime.focus_passive(), "终端会话应提供被动捕获面");
+
+    runtime.wheel(9.0, -24.0);
+    runtime.run_frame(&mut host, 0.016);
+    match rx.try_recv() {
+        Ok(UiAction::Scroll { session, delta }) => {
+            assert_eq!(session, 1);
+            assert_eq!(delta, -24.0, "终端滚动只取 weaveui 滚轮命令的纵轴");
+        }
+        Ok(_) => panic!("滚轮不应产生其它动作"),
+        Err(_) => panic!("滚轮命令应送到当前会话"),
+    }
+}
+
+#[test]
+fn dialog_uses_select_for_local_shell() {
+    let (mut runtime, _) = runtime_with(Screen::Idle, "", true);
+    let mut host = NoHost::default();
+    let modal = runtime.store().overlays()[0].root;
+    let trigger_label = find_exact_text_node(runtime.store(), modal, "PowerShell 7")
+        .expect("Select 应显示当前 Shell");
+    let trigger = parent_of(runtime.store(), modal, trigger_label).expect("Select 触发器存在");
+    let name_label = find_exact_text_node(runtime.store(), modal, "名称").expect("名称字段存在");
+    let name_box = parent_of(runtime.store(), modal, name_label).expect("标签容器存在");
+    let name_row = parent_of(runtime.store(), modal, name_box).expect("字段行存在");
+    let name_input = find_first_text_input(runtime.store(), name_row).expect("名称输入框存在");
+    let trigger_width = runtime
+        .store()
+        .get(trigger)
+        .unwrap()
+        .layout()
+        .bounds()
+        .width();
+    let name_width = runtime
+        .store()
+        .get(name_input)
+        .unwrap()
+        .layout()
+        .bounds()
+        .width();
+    assert!(
+        (trigger_width - name_width).abs() < 0.5,
+        "Select 宽度必须与第一行输入框对齐：select={trigger_width} name={name_width}"
+    );
+    let center = runtime
+        .store()
+        .get(trigger)
+        .unwrap()
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(center.x, center.y);
+    runtime.pointer_up(center.x, center.y);
+    runtime.run_frame(&mut host, 0.016);
+    assert_eq!(runtime.store().overlays().len(), 2, "Select 应展开独立浮层");
+
+    let menu = runtime.store().overlays()[1].root;
+    let option_label = find_exact_text_node(runtime.store(), menu, "Git Bash").expect("选项存在");
+    let option = parent_of(runtime.store(), menu, option_label).expect("选项行存在");
+    let center = runtime
+        .store()
+        .get(option)
+        .unwrap()
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(center.x, center.y);
+    runtime.pointer_up(center.x, center.y);
+    runtime.run_frame(&mut host, 0.016);
+
+    assert_eq!(
+        runtime.store().overlays().len(),
+        1,
+        "选中后 Select 浮层收起"
+    );
+    let modal = runtime.store().overlays()[0].root;
+    assert!(
+        has_text(runtime.store(), modal, "当前 Shell：Git Bash"),
+        "摘要应跟随 Select 的选择更新"
+    );
+}
+
+#[test]
+fn dialog_button_hover_changes_background() {
+    let (mut runtime, _) = runtime_with(Screen::Idle, "", true);
+    let mut host = NoHost::default();
+    let modal = runtime.store().overlays()[0].root;
+    let label = find_exact_text_node(runtime.store(), modal, "连接").expect("连接按钮存在");
+    let button = parent_of(runtime.store(), modal, label).expect("按钮父节点存在");
+    let background = |runtime: &Runtime| {
+        runtime
+            .store()
+            .get(button)
+            .unwrap()
+            .style()
+            .visual
+            .background
+    };
+    let base = background(&runtime);
+    let center = runtime
+        .store()
+        .get(button)
+        .unwrap()
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_move(center.x, center.y);
+    runtime.run_frame(&mut host, 0.016);
+    let hovered = background(&runtime);
+    assert_ne!(base, hovered, "指针进入按钮后应写入 hover 样式");
+
+    runtime.pointer_move(1.0, 1.0);
+    runtime.run_frame(&mut host, 0.016);
+    assert_eq!(background(&runtime), base, "指针离开后应恢复默认样式");
 }
