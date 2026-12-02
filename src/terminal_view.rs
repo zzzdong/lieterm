@@ -9,12 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use weaveui::dom::{
-    Element, FlexDirection, FontSpec, ImageData, ImageFit, ImageQuality, NodeData, PositionType,
-    RawCommand,
+    Element, EventFlow, FlexDirection, FontSpec, ImageData, ImageFit, ImageQuality, Length,
+    NodeData, PointerButton, PointerEvents, PositionType, RawCommand, Style, UiEvent, UiEventKind,
+    WidgetId,
 };
 use weaveui::geom::{Color, Edges, Size};
 use weaveui::markup::{self, CustomWidget};
-use weaveui::widget::{Component, Ctx, WidgetHandle};
+use weaveui::widget::{Component, Ctx, MenuItem, MenuItemAction, WidgetHandle};
 
 use crate::app::{Screen, Shared};
 use crate::term::Terminal;
@@ -35,6 +36,8 @@ fn capture_data(ime: bool) -> NodeData {
         selection_color: None,
         passive: true,
         ime,
+        // 终端右键由自身上下文菜单处理，不要叠加编辑菜单。
+        context_menu: false,
     }
 }
 
@@ -44,12 +47,16 @@ pub struct TerminalView {
     attrs: Vec<(String, String)>,
     image: Element,
     capture: Element,
+    /// 终端右键菜单：只有「复制」一项，无选区时禁用。
+    menu: Option<MenuItem>,
     last_size: Size,
     last_scale: f64,
     last_cols: usize,
     last_rows: usize,
     last_ime: bool,
     cursor_visible: bool,
+    /// 正在拖选：按下后在捕获面上移动，抬起结束。
+    dragging: bool,
 }
 
 impl TerminalView {
@@ -60,12 +67,14 @@ impl TerminalView {
             attrs,
             image: Element::default(),
             capture: Element::default(),
+            menu: None,
             last_size: Size::new(0.0, 0.0),
             last_scale: -1.0,
             last_cols: 0,
             last_rows: 0,
             last_ime: false,
             cursor_visible: true,
+            dragging: false,
         }
     }
 
@@ -75,6 +84,23 @@ impl TerminalView {
             .ok()?
             .active_session()
             .map(|session| Arc::clone(&session.terminal))
+    }
+
+    /// 选区变了要让下一帧重画画面。
+    fn mark_dirty(&self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.term_dirty = true;
+        }
+    }
+
+    /// 当前终端选区文本；没有选区（或文本为空）返回 `None`。
+    fn selection_text(&self) -> Option<String> {
+        let terminal = self.active_terminal()?;
+        let terminal = terminal.lock().ok()?;
+        terminal
+            .has_selection()
+            .then(|| terminal.selection_text())
+            .filter(|text| !text.is_empty())
     }
 }
 
@@ -105,7 +131,18 @@ impl Component for TerminalView {
             layout.position = PositionType::Absolute;
             layout.inset = Edges::all(0.0);
         });
-        cx.edit_visual(self.capture, |visual| visual.background = Color::TRANSPARENT);
+        cx.edit_visual(self.capture, |visual| {
+            visual.background = Color::TRANSPARENT
+        });
+
+        // 右键菜单挂在画布根下：触发器收起成 0×0，只借用浮层与动作上报。
+        let menu = MenuItem::build(cx, root, "", &["复制"]);
+        let mut hidden = Style::default();
+        hidden.layout.width = Length::px(0.0);
+        hidden.layout.height = Length::px(0.0);
+        hidden.visual.pointer_events = PointerEvents::None;
+        menu.set_trigger_style(cx, hidden, None);
+        self.menu = Some(menu);
 
         let in_session = self
             .shared
@@ -124,6 +161,31 @@ impl Component for TerminalView {
     }
 
     fn command(&mut self, command: &RawCommand, cx: &mut Ctx<'_>) -> bool {
+        if let RawCommand::Key {
+            name, ctrl, shift, ..
+        } = command
+            && *ctrl
+            && *shift
+            && name.eq_ignore_ascii_case("c")
+        {
+            // Ctrl+Shift+C：有选区就复制，没有就落回普通 Ctrl+C（远端收 ^C）。
+            let Some(text) = self.selection_text() else {
+                return false;
+            };
+            cx.set_clipboard(text);
+            return true;
+        }
+        if let RawCommand::ContextClick { key, x, y, .. } = command
+            && *key == self.capture
+        {
+            // 右键菜单落在终端画面：复制项随选区有无实时启用 / 禁用。
+            let Some(menu) = &self.menu else {
+                return false;
+            };
+            menu.set_item_enabled(cx, 0, self.selection_text().is_some());
+            menu.open_at(cx, *x, *y);
+            return true;
+        }
         let RawCommand::Timer { tag, .. } = command else {
             return false;
         };
@@ -157,6 +219,71 @@ impl Component for TerminalView {
             }
             _ => false,
         }
+    }
+
+    fn on_child_action(
+        &mut self,
+        from: WidgetId,
+        action: &mut dyn std::any::Any,
+        cx: &mut Ctx<'_>,
+    ) -> bool {
+        let Some(menu) = &self.menu else {
+            return false;
+        };
+        if menu.handle(cx).id != from {
+            return false;
+        }
+        let Some(MenuItemAction::Selected(0)) = action.downcast_ref::<MenuItemAction>() else {
+            return false;
+        };
+        if let Some(text) = self.selection_text() {
+            cx.set_clipboard(text);
+        }
+        true
+    }
+
+    fn on(&mut self, event: &UiEvent, cx: &mut Ctx<'_>) -> EventFlow {
+        let Some(terminal) = self.active_terminal() else {
+            return EventFlow::Pass;
+        };
+        // 指针是世界坐标，网格换算要减掉画面节点的左上角。
+        let (left, top) = cx
+            .bounds(self.image)
+            .map(|bounds| (bounds.min_x(), bounds.min_y()))
+            .unwrap_or((0.0, 0.0));
+        let to_point =
+            |terminal: &Terminal, x: f64, y: f64| terminal.position_at(x - left, y - top);
+        match &event.kind {
+            UiEventKind::PointerDown {
+                button: PointerButton::Primary,
+                x,
+                y,
+            } => {
+                if let Ok(mut terminal) = terminal.lock() {
+                    let point = to_point(&terminal, *x, *y);
+                    terminal.begin_selection(point);
+                }
+                self.dragging = true;
+                self.mark_dirty();
+            }
+            UiEventKind::PointerMove { x, y } if self.dragging => {
+                if let Ok(mut terminal) = terminal.lock() {
+                    let point = to_point(&terminal, *x, *y);
+                    terminal.extend_selection(point);
+                }
+                self.mark_dirty();
+            }
+            UiEventKind::PointerUp { .. } if self.dragging => {
+                self.dragging = false;
+                if let Ok(mut terminal) = terminal.lock() {
+                    terminal.finish_selection();
+                }
+                self.mark_dirty();
+            }
+            _ => {}
+        }
+        // 选区是叠加层：事件本身不消费，聚焦 / 右键菜单等原语行为照常发生。
+        EventFlow::Pass
     }
 
     fn tick(&mut self, _dt: f64, cx: &mut Ctx<'_>) {

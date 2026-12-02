@@ -22,6 +22,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::app::{Bridge, SshEvent, UiEvent};
 use crate::known_hosts::{HostKeyStatus, KnownHosts};
 use crate::ssh_config;
+use crate::zmodem;
 
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
@@ -269,15 +270,18 @@ impl SshConnection {
             .await
             .context("启动 shell 失败")?;
 
+        let mut scanner = zmodem::Scanner::default();
+        let mut state: Option<Zmodem> = None;
+
         loop {
             tokio::select! {
                 message = channel.wait() => {
                     match message {
                         Some(ChannelMsg::Data { data }) => {
-                            bridge.notify(SshEvent::Data(data.to_vec()));
+                            receive(&mut channel, bridge, &mut scanner, &mut state, &data).await?;
                         }
                         Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
-                            bridge.notify(SshEvent::Data(data.to_vec()));
+                            receive(&mut channel, bridge, &mut scanner, &mut state, &data).await?;
                         }
                         Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
                         Some(_) => {}
@@ -286,13 +290,36 @@ impl SshConnection {
                 event = input.recv() => {
                     match event {
                         Some(UiEvent::Input(bytes)) if bytes.is_empty() => {}
+                        Some(UiEvent::Input(bytes)) if state.is_some() => {
+                            // 传输期间输入只认 Ctrl+C：中止并交还终端。
+                            if bytes.contains(&0x03) {
+                                cancel(&mut channel, &mut state, bridge, "已中止 ZMODEM 传输").await?;
+                            }
+                        }
                         Some(UiEvent::Input(bytes)) => {
                             channel.data_bytes(bytes).await.context("发送终端输入失败")?;
                         }
                         Some(UiEvent::Resize { cols, rows, px_width, px_height }) => {
                             channel.window_change(cols, rows, px_width, px_height).await?;
                         }
+                        Some(UiEvent::ZmodemFiles(files)) => {
+                            if let Some(Zmodem::Awaiting { role: zmodem::Role::Upload, .. }) = state {
+                                choose_upload(&mut channel, bridge, &mut state, files).await?;
+                            }
+                        }
+                        Some(UiEvent::ZmodemTarget(dir)) => {
+                            if let Some(Zmodem::Awaiting { role: zmodem::Role::Download, .. }) = state {
+                                choose_download(&mut channel, bridge, &mut state, dir).await?;
+                            }
+                        }
                         None => break,
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(zmodem::TIMEOUT_SECONDS)), if matches!(state, Some(Zmodem::Active(_))) => {
+                    if let Some(Zmodem::Active(transfer)) = state.as_mut() {
+                        let out = transfer.timeout();
+                        write(&mut channel, out).await?;
+                        settle(&mut channel, bridge, &mut state).await?;
                     }
                 }
             }
@@ -311,6 +338,191 @@ impl SshConnection {
         }
         Ok(())
     }
+}
+
+type SshChannel = russh::Channel<client::Msg>;
+
+/// 终端里进行中的 ZMODEM：等用户选文件 / 目录，或正在传。
+enum Zmodem {
+    Awaiting { role: zmodem::Role, wire: Vec<u8> },
+    Active(Box<zmodem::Transfer>),
+}
+
+async fn write(channel: &mut SshChannel, bytes: Vec<u8>) -> Result<()> {
+    if !bytes.is_empty() {
+        channel
+            .data_bytes(bytes)
+            .await
+            .context("发送 ZMODEM 数据失败")?;
+    }
+    Ok(())
+}
+
+/// 远端输出到达：普通文本上屏，ZMODEM 起始帧转入协议处理。
+async fn receive(
+    channel: &mut SshChannel,
+    bridge: &Bridge,
+    scanner: &mut zmodem::Scanner,
+    state: &mut Option<Zmodem>,
+    data: &[u8],
+) -> Result<()> {
+    if let Some(Zmodem::Awaiting { wire, .. }) = state {
+        // 用户还在选择：远端会反复重发起始帧，先攒着（上限防失控）。
+        if wire.len() < 64 * 1024 {
+            wire.extend_from_slice(data);
+        }
+        return Ok(());
+    }
+    if let Some(Zmodem::Active(transfer)) = state.as_mut() {
+        let out = transfer.feed(data);
+        drive(channel, transfer, out).await?;
+        return settle(channel, bridge, state).await;
+    }
+    let (display, detected) = scanner.push(data);
+    if !display.is_empty() {
+        bridge.notify(SshEvent::Data(display));
+    }
+    if let Some(detection) = detected {
+        bridge.notify(SshEvent::ZmodemRequest {
+            upload: detection.role == zmodem::Role::Upload,
+        });
+        *state = Some(Zmodem::Awaiting {
+            role: detection.role,
+            wire: detection.wire,
+        });
+    }
+    Ok(())
+}
+
+/// 用户选好了上传文件（空 = 取消）。
+async fn choose_upload(
+    channel: &mut SshChannel,
+    bridge: &Bridge,
+    state: &mut Option<Zmodem>,
+    files: Vec<PathBuf>,
+) -> Result<()> {
+    let Some(Zmodem::Awaiting {
+        role: zmodem::Role::Upload,
+        wire,
+    }) = state.take()
+    else {
+        return Ok(());
+    };
+    if files.is_empty() {
+        write(channel, zmodem::CANCEL.to_vec()).await?;
+        bridge.notify(SshEvent::ZmodemNotice("已取消 ZMODEM 上传".to_owned()));
+        return Ok(());
+    }
+    match zmodem::Transfer::upload(files) {
+        Ok(mut transfer) => {
+            // 等待选择期间对端可能重发多次 ZRINIT，只喂第一帧。
+            let out = transfer.feed(zmodem::first_frame(&wire));
+            drive(channel, &mut transfer, out).await?;
+            if transfer.is_done() {
+                bridge.notify(SshEvent::ZmodemNotice(transfer.summary()));
+            } else {
+                *state = Some(Zmodem::Active(Box::new(transfer)));
+            }
+        }
+        Err(err) => {
+            write(channel, zmodem::CANCEL.to_vec()).await?;
+            bridge.notify(SshEvent::ZmodemNotice(format!("ZMODEM 上传失败：{err:#}")));
+        }
+    }
+    Ok(())
+}
+
+/// 用户选好了下载目录（`None` = 取消）。
+async fn choose_download(
+    channel: &mut SshChannel,
+    bridge: &Bridge,
+    state: &mut Option<Zmodem>,
+    dir: Option<PathBuf>,
+) -> Result<()> {
+    let Some(Zmodem::Awaiting {
+        role: zmodem::Role::Download,
+        wire: _,
+    }) = state.take()
+    else {
+        return Ok(());
+    };
+    let Some(dir) = dir else {
+        write(channel, zmodem::CANCEL.to_vec()).await?;
+        bridge.notify(SshEvent::ZmodemNotice("已取消 ZMODEM 下载".to_owned()));
+        return Ok(());
+    };
+    match zmodem::Transfer::download(dir) {
+        Ok(mut transfer) => {
+            // 接收端在构造时就排好了 ZRINIT；触发检测的 ZRQINIT 直接丢掉，
+            // 否则会再回一个 ZRINIT，让对端重复发 ZFILE。
+            let out = transfer.poll();
+            drive(channel, &mut transfer, out).await?;
+            if transfer.is_done() {
+                bridge.notify(SshEvent::ZmodemNotice(transfer.summary()));
+            } else {
+                *state = Some(Zmodem::Active(Box::new(transfer)));
+            }
+        }
+        Err(err) => {
+            write(channel, zmodem::CANCEL.to_vec()).await?;
+            bridge.notify(SshEvent::ZmodemNotice(format!("ZMODEM 下载失败：{err:#}")));
+        }
+    }
+    Ok(())
+}
+
+/// 用户取消 / Ctrl+C：中止并通知对端。
+async fn cancel(
+    channel: &mut SshChannel,
+    state: &mut Option<Zmodem>,
+    bridge: &Bridge,
+    message: &str,
+) -> Result<()> {
+    let bytes = match state.take() {
+        Some(Zmodem::Active(mut transfer)) => transfer.abort(),
+        Some(Zmodem::Awaiting { .. }) => zmodem::CANCEL.to_vec(),
+        None => Vec::new(),
+    };
+    write(channel, bytes).await?;
+    bridge.notify(SshEvent::ZmodemNotice(message.to_owned()));
+    Ok(())
+}
+
+/// 不断把状态机产出的字节写回远端，直到空闲或结束。
+async fn drive(
+    channel: &mut SshChannel,
+    transfer: &mut zmodem::Transfer,
+    mut out: Vec<u8>,
+) -> Result<()> {
+    loop {
+        write(channel, std::mem::take(&mut out)).await?;
+        if transfer.is_done() {
+            break;
+        }
+        out = transfer.poll();
+        if out.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// 传输结束就收口并给出提示。
+async fn settle(
+    channel: &mut SshChannel,
+    bridge: &Bridge,
+    state: &mut Option<Zmodem>,
+) -> Result<()> {
+    let done = if let Some(Zmodem::Active(transfer)) = state.as_mut() {
+        drive(channel, transfer, Vec::new()).await?;
+        transfer.is_done()
+    } else {
+        false
+    };
+    if done && let Some(Zmodem::Active(transfer)) = state.take() {
+        bridge.notify(SshEvent::ZmodemNotice(transfer.summary()));
+    }
+    Ok(())
 }
 
 pub fn spawn(
@@ -567,8 +779,11 @@ mod tests {
                     event:
                         SshEvent::SftpReady { .. }
                         | SshEvent::SftpListing { .. }
+                        | SshEvent::SftpRoot { .. }
                         | SshEvent::SftpNotice(_)
                         | SshEvent::SftpError(_)
+                        | SshEvent::ZmodemRequest { .. }
+                        | SshEvent::ZmodemNotice(_)
                         | SshEvent::Closed,
                     ..
                 }))

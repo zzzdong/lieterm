@@ -20,8 +20,8 @@
   <Row id="command_bar" height="38" align="center" padding="4 8" gap="6"
        bg="@bg-color-container"
        border="1 0 0 0" border-color="@border-level-2-color">
-    <TextField id="command" placeholder="快捷命令（回车或点发送）" width="320"
-               on-change="EditCommand"/>
+    <Input id="command" placeholder="快捷命令（回车或点发送）" width="320"
+           on-change="EditCommand"/>
     <Button id="send" label="发送" on-click="SendCommand"/>
     <Button id="macro_clear" label="清屏" variant="text" on-click="MacroClear"/>
     <Button id="macro_date" label="日期" variant="text" on-click="MacroDate"/>

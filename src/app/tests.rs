@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
-use weaveui::dom::{Dom, Element, ImageFit, NodeData};
+use weaveui::dom::{Display, Dom, Element, ImageFit, NodeData};
 use weaveui::id::WidgetId;
 use weaveui::runtime::{NoHost, Runtime};
 use weaveui::widget::UiTheme;
@@ -20,6 +20,19 @@ fn test_terminal() -> Arc<Mutex<Terminal>> {
             cell_height: term::DEFAULT_CELL_HEIGHT,
         },
     )))
+}
+
+/// 一条保存记录：文件夹为空即挂在根级。
+fn saved_session(name: &str, folder: &str, kind: u8, host: &str) -> SavedSession {
+    SavedSession {
+        name: name.to_owned(),
+        folder: folder.to_owned(),
+        kind,
+        host: host.to_owned(),
+        port: 22,
+        user: "root".to_owned(),
+        identity: String::new(),
+    }
 }
 
 fn seed_session(shared: &mut Shared, screen: Screen, title: &str) {
@@ -155,17 +168,49 @@ fn click_ssh_tab(runtime: &mut Runtime) {
 }
 
 fn has_terminal_image(store: &Dom, id: Element) -> bool {
-    let mut nodes = Vec::new();
-    walk(store, id, &mut nodes);
-    nodes.iter().any(|node| {
-        matches!(
-            store.get(*node).map(|node| node.data()),
-            Some(NodeData::Image {
-                data,
-                fit: ImageFit::Fill,
-                ..
-            }) if data.width > 1 && data.height > 1
-        )
+    find_terminal_image(store, id).is_some()
+}
+
+fn find_terminal_image(store: &Dom, id: Element) -> Option<Element> {
+    if matches!(
+        store.get(id).map(|node| node.data()),
+        Some(NodeData::Image {
+            data,
+            fit: ImageFit::Fill,
+            ..
+        }) if data.width > 1 && data.height > 1
+    ) {
+        return Some(id);
+    }
+    store
+        .children(id)
+        .iter()
+        .find_map(|child| find_terminal_image(store, *child))
+}
+
+/// 节点自身或任一祖先 `display: none` 即视为不可见。
+fn hidden_by_display(store: &Dom, root: Element, target: Element) -> bool {
+    fn path(store: &Dom, from: Element, target: Element, stack: &mut Vec<Element>) -> bool {
+        stack.push(from);
+        if from == target {
+            return true;
+        }
+        for child in store.children(from) {
+            if path(store, *child, target, stack) {
+                return true;
+            }
+        }
+        stack.pop();
+        false
+    }
+    let mut stack = Vec::new();
+    if !path(store, root, target, &mut stack) {
+        return true;
+    }
+    stack.iter().any(|node| {
+        store
+            .get(*node)
+            .is_some_and(|node| node.style().layout.display == Display::None)
     })
 }
 
@@ -393,29 +438,33 @@ fn menu_bar_declares_the_three_menus() {
 }
 
 #[test]
-fn sftp_sidebar_declares_browsing_and_transfer_controls() {
+fn sftp_sidebar_shows_a_remote_tree_with_icon_toolbar() {
+    let mut listings = std::collections::HashMap::new();
+    listings.insert(
+        "/home".to_owned(),
+        vec![
+            SftpEntry {
+                name: "logs".to_owned(),
+                is_dir: true,
+            },
+            SftpEntry {
+                name: "demo.txt".to_owned(),
+                is_dir: false,
+            },
+        ],
+    );
     let shared = Arc::new(Mutex::new(Shared {
         screen: Screen::Session,
         width: 320.0,
         height: 240.0,
         sidebar_tab: 1,
+        dialog_open: false,
         sftp: SftpState {
             open: true,
             path: "/home".to_owned(),
-            entries: vec![
-                SftpEntry {
-                    name: "..".to_owned(),
-                    is_dir: true,
-                    size: 0,
-                },
-                SftpEntry {
-                    name: "demo.txt".to_owned(),
-                    is_dir: false,
-                    size: 12,
-                },
-            ],
-            local_path: "C:/tmp/demo.txt".to_owned(),
+            listings,
             notice: "就绪".to_owned(),
+            rev: 1,
             ..SftpState::default()
         },
         ..Shared::default()
@@ -426,19 +475,528 @@ fn sftp_sidebar_declares_browsing_and_transfer_controls() {
     runtime.mount(Root::new(shared, actions));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
 
     let root = runtime.store().root();
-    for label in [
-        "SFTP",
-        "远端路径",
-        "上传",
-        "下载",
-        "关闭",
-        "demo.txt",
-        "就绪",
-    ] {
+    for label in ["SFTP", "/home", "logs", "demo.txt", "就绪"] {
         assert!(has_text(runtime.store(), root, label), "侧边栏缺少 {label}");
     }
+
+    // 工具栏是 4 个图标按钮，文案在 tooltip 上。
+    let mut nodes = Vec::new();
+    walk(runtime.store(), root, &mut nodes);
+    let tooltips: Vec<String> = nodes
+        .iter()
+        .filter_map(|node| {
+            runtime
+                .store()
+                .get(*node)?
+                .tooltip()
+                .map(|tip| tip.to_string())
+        })
+        .collect();
+    for label in ["上一层", "上传文件", "上传文件夹", "下载"] {
+        assert!(
+            tooltips.iter().any(|tip| tip == label),
+            "工具栏缺少 {label}"
+        );
+    }
+}
+
+/// SFTP 树：根已加载但收起；点目录行展开，未加载的目录按需发 List。
+#[test]
+fn sftp_tree_expands_and_lazily_lists_directories() {
+    let mut listings = std::collections::HashMap::new();
+    listings.insert(
+        "/home".to_owned(),
+        vec![
+            SftpEntry {
+                name: "logs".to_owned(),
+                is_dir: true,
+            },
+            SftpEntry {
+                name: "demo.txt".to_owned(),
+                is_dir: false,
+            },
+        ],
+    );
+    let shared = Arc::new(Mutex::new(Shared {
+        screen: Screen::Session,
+        width: 640.0,
+        height: 400.0,
+        sidebar_tab: 1,
+        dialog_open: false,
+        sftp: SftpState {
+            open: true,
+            path: "/home".to_owned(),
+            listings,
+            notice: "就绪".to_owned(),
+            rev: 1,
+            ..SftpState::default()
+        },
+        ..Shared::default()
+    }));
+    let (actions, rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::new(shared, actions));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+
+    let root = runtime.store().root();
+    let demo = find_exact_text_node(runtime.store(), root, "demo.txt").expect("文件行");
+    assert!(
+        hidden_by_display(runtime.store(), root, demo),
+        "根目录默认收起"
+    );
+
+    let click_row = |runtime: &mut Runtime, host: &mut NoHost, label: &str| {
+        let text = find_exact_text_node(runtime.store(), runtime.store().root(), label)
+            .unwrap_or_else(|| panic!("找不到行 {label}"));
+        let row = parent_of(runtime.store(), runtime.store().root(), text).expect("行根");
+        let center = runtime
+            .store()
+            .get(row)
+            .expect("行存在")
+            .layout()
+            .bounds()
+            .center();
+        runtime.pointer_down(center.x, center.y);
+        runtime.pointer_up(center.x, center.y);
+        runtime.run_frame(host, 0.016);
+    };
+
+    click_row(&mut runtime, &mut host, "/home");
+    let demo = find_exact_text_node(runtime.store(), runtime.store().root(), "demo.txt")
+        .expect("文件行仍在");
+    assert!(
+        !hidden_by_display(runtime.store(), runtime.store().root(), demo),
+        "展开根目录后子行可见"
+    );
+
+    // 未加载过的目录：展开时请求一次 List。
+    click_row(&mut runtime, &mut host, "logs");
+    match rx.try_recv() {
+        Ok(UiAction::SftpAction(crate::sftp::SftpAction::List(path))) => {
+            assert_eq!(path, "/home/logs")
+        }
+        Ok(_) => panic!("展开目录只应发 List"),
+        Err(_) => panic!("展开未加载目录应发出 List"),
+    }
+}
+
+/// 侧栏两页互斥显示时不能重建 body：终端一旦重新挂载就会闪一下。
+#[test]
+fn switching_sidebar_tab_keeps_the_terminal_mounted() {
+    let shared = Arc::new(Mutex::new(Shared {
+        screen: Screen::Session,
+        width: 640.0,
+        height: 400.0,
+        sidebar_open: true,
+        status: "term | 80×24".to_owned(),
+        dialog_open: false,
+        ..Shared::default()
+    }));
+    if let Ok(mut shared) = shared.lock() {
+        seed_session(&mut shared, Screen::Session, "term");
+    }
+    let (actions, _rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::new(Arc::clone(&shared), actions));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+
+    let image = find_terminal_image(runtime.store(), runtime.store().root()).expect("终端图像节点");
+    let sftp_toolbar = |runtime: &Runtime| {
+        let mut nodes = Vec::new();
+        walk(runtime.store(), runtime.store().root(), &mut nodes);
+        nodes
+            .into_iter()
+            .find(|node| {
+                runtime
+                    .store()
+                    .get(*node)
+                    .and_then(|data| data.tooltip())
+                    .is_some_and(|tip| tip.as_ref() == "上一层")
+            })
+            .expect("SFTP 页的工具栏")
+    };
+    assert!(
+        hidden_by_display(
+            runtime.store(),
+            runtime.store().root(),
+            sftp_toolbar(&runtime)
+        ),
+        "初始停在会话页"
+    );
+
+    if let Ok(mut shared) = shared.lock() {
+        shared.sidebar_tab = 1;
+    }
+    runtime.run_frame(&mut host, 0.016);
+    assert!(
+        runtime.store().get(image).is_some(),
+        "切到 SFTP 页不能重建终端画面"
+    );
+    assert!(
+        !hidden_by_display(
+            runtime.store(),
+            runtime.store().root(),
+            sftp_toolbar(&runtime)
+        ),
+        "切到 SFTP 页后工具栏应可见"
+    );
+
+    if let Ok(mut shared) = shared.lock() {
+        shared.sidebar_tab = 0;
+    }
+    runtime.run_frame(&mut host, 0.016);
+    assert!(
+        runtime.store().get(image).is_some(),
+        "切回会话页同样不能重建终端画面"
+    );
+    assert!(
+        hidden_by_display(
+            runtime.store(),
+            runtime.store().root(),
+            sftp_toolbar(&runtime)
+        ),
+        "切回会话页后 SFTP 页隐藏"
+    );
+}
+
+#[test]
+fn add_folder_rejects_blank_and_duplicate_names() {
+    let mut folders = vec!["服务器".to_owned()];
+    assert!(!add_folder(&mut folders, "  "), "空名不建");
+    assert!(!add_folder(&mut folders, "服务器"), "同名不重复");
+    assert!(add_folder(&mut folders, " 本地 "), "名字两端空白会被裁掉");
+    assert_eq!(folders, vec!["服务器".to_owned(), "本地".to_owned()]);
+}
+
+/// 会话树：文件夹在根、会话挂在文件夹下，点文件夹行展开。
+#[test]
+fn saved_sessions_render_as_a_tree_under_their_folder() {
+    let shared = Arc::new(Mutex::new(Shared {
+        screen: Screen::Session,
+        width: 640.0,
+        height: 400.0,
+        sidebar_open: true,
+        dialog_open: false,
+        folders: vec!["服务器".to_owned()],
+        saved: vec![
+            saved_session("prod", "服务器", 1, "example.com"),
+            saved_session("pwsh", "", 0, "pwsh"),
+        ],
+        status: "term | 80×24".to_owned(),
+        ..Shared::default()
+    }));
+    if let Ok(mut shared) = shared.lock() {
+        seed_session(&mut shared, Screen::Session, "term");
+    }
+    let (actions, _rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::new(shared, actions));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+
+    let root = runtime.store().root();
+    let prod = find_exact_text_node(runtime.store(), root, "prod").expect("文件夹里的会话行");
+    assert!(
+        hidden_by_display(runtime.store(), root, prod),
+        "文件夹默认收起，子行隐藏"
+    );
+    let pwsh = find_exact_text_node(runtime.store(), root, "pwsh").expect("根级会话行");
+    assert!(
+        !hidden_by_display(runtime.store(), root, pwsh),
+        "根级会话直接可见"
+    );
+
+    // 文件夹行（箭头之外的区域）单击即展开。
+    let folder_text = find_exact_text_node(runtime.store(), root, "服务器").expect("文件夹行");
+    let row = parent_of(runtime.store(), root, folder_text).expect("文件夹行根");
+    let center = runtime
+        .store()
+        .get(row)
+        .expect("行存在")
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(center.x, center.y);
+    runtime.pointer_up(center.x, center.y);
+    runtime.run_frame(&mut host, 0.016);
+
+    let prod = find_exact_text_node(runtime.store(), root, "prod").expect("会话行仍在");
+    assert!(
+        !hidden_by_display(runtime.store(), root, prod),
+        "展开后子行可见"
+    );
+}
+
+/// 会话行双击连接：走 `connect_saved`，行为与旧的平铺列表一致。
+#[test]
+fn double_clicking_a_saved_session_opens_it() {
+    let shared = Arc::new(Mutex::new(Shared {
+        screen: Screen::Session,
+        width: 640.0,
+        height: 400.0,
+        sidebar_open: true,
+        dialog_open: false,
+        saved: vec![saved_session("pwsh", "", 0, "pwsh")],
+        status: "term | 80×24".to_owned(),
+        ..Shared::default()
+    }));
+    if let Ok(mut shared) = shared.lock() {
+        seed_session(&mut shared, Screen::Session, "term");
+    }
+    let (actions, rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::new(shared, actions));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+
+    let root = runtime.store().root();
+    let text = find_exact_text_node(runtime.store(), root, "pwsh").expect("会话行");
+    let row = parent_of(runtime.store(), root, text).expect("会话行根");
+    let center = runtime
+        .store()
+        .get(row)
+        .expect("行存在")
+        .layout()
+        .bounds()
+        .center();
+    for _ in 0..2 {
+        runtime.pointer_down(center.x, center.y);
+        runtime.pointer_up(center.x, center.y);
+        runtime.run_frame(&mut host, 0.016);
+    }
+    match rx.try_recv() {
+        Ok(UiAction::OpenLocal { shell }) => assert_eq!(shell, "pwsh"),
+        Ok(_) => panic!("双击会话只应发起本地连接"),
+        Err(_) => panic!("双击会话应发起连接"),
+    }
+}
+
+/// 连接对话框提供文件夹选择：默认根目录。
+#[test]
+fn dialog_offers_a_folder_selector() {
+    let (runtime, _) = runtime_with(Screen::Idle, "", true);
+    let modal = runtime.store().overlays()[0].root;
+    assert!(has_text(runtime.store(), modal, "文件夹"), "缺少文件夹标签");
+    assert!(
+        has_text(runtime.store(), modal, "（根目录）"),
+        "默认应显示根目录选项"
+    );
+}
+
+/// 在终端画面上拖选：指针坐标要换成格坐标，选中文本可复制。
+#[test]
+fn dragging_over_the_terminal_selects_text() {
+    let shared = Arc::new(Mutex::new(Shared {
+        screen: Screen::Session,
+        width: 640.0,
+        height: 400.0,
+        status: "term | 80×24".to_owned(),
+        dialog_open: false,
+        ..Shared::default()
+    }));
+    if let Ok(mut shared) = shared.lock() {
+        seed_session(&mut shared, Screen::Session, "term");
+        let terminal = Arc::clone(&shared.sessions[0].terminal);
+        terminal
+            .lock()
+            .expect("终端锁")
+            .advance(b"hello world\r\nsecond line");
+    }
+    let (actions, _rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::new(Arc::clone(&shared), actions));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+
+    let image = find_terminal_image(runtime.store(), runtime.store().root()).expect("终端画面");
+    let bounds = runtime
+        .store()
+        .get(image)
+        .expect("图像存在")
+        .layout()
+        .bounds();
+    let cell = shared
+        .lock()
+        .expect("共享状态")
+        .sessions
+        .first()
+        .map(|session| session.terminal.lock().expect("终端锁").cell_width())
+        .expect("会话存在");
+    let y = bounds.min_y() + 9.0;
+    runtime.pointer_down(bounds.min_x() + 1.0, y);
+    runtime.run_frame(&mut host, 0.016);
+    runtime.pointer_move(bounds.min_x() + 4.0 * cell + 1.0, y);
+    runtime.run_frame(&mut host, 0.016);
+    runtime.pointer_up(bounds.min_x() + 4.0 * cell + 1.0, y);
+    runtime.run_frame(&mut host, 0.016);
+
+    let text = shared
+        .lock()
+        .expect("共享状态")
+        .sessions
+        .first()
+        .expect("会话存在")
+        .terminal
+        .lock()
+        .expect("终端锁")
+        .selection_text();
+    assert_eq!(text, "hello", "拖过前五格应选中 hello");
+}
+
+/// 右键菜单：有选区时「复制」可用，点选后把选区文本写入剪贴板。
+#[test]
+fn right_click_menu_copies_the_selected_text() {
+    let (shared, mut runtime, mut host) = session_runtime(b"hello world");
+    let bounds = terminal_bounds(&runtime);
+    drag_select(&mut runtime, &mut host, &shared, bounds, "hello");
+
+    runtime.secondary_down(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
+    runtime.secondary_up(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
+    runtime.run_frame(&mut host, 0.016);
+    assert_eq!(runtime.store().overlays().len(), 1, "右键应打开菜单");
+    let menu = runtime.store().overlays()[0].root;
+    assert!(has_text(runtime.store(), menu, "复制"), "菜单缺少复制项");
+
+    let copy_row = menu_row(&runtime, menu, "复制");
+    let center = runtime
+        .store()
+        .get(copy_row)
+        .expect("复制项存在")
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(center.x, center.y);
+    runtime.pointer_up(center.x, center.y);
+    runtime.run_frame(&mut host, 0.016);
+    assert_eq!(host.clipboard.as_deref(), Some("hello"), "应复制选区文本");
+    assert!(runtime.store().overlays().is_empty(), "选中后菜单收起");
+}
+
+/// 没有选区时右键菜单仍打开，但「复制」禁用，点击不写剪贴板。
+#[test]
+fn right_click_menu_disables_copy_without_a_selection() {
+    let (_shared, mut runtime, mut host) = session_runtime(b"hello world");
+    let bounds = terminal_bounds(&runtime);
+
+    runtime.secondary_down(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
+    runtime.secondary_up(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
+    runtime.run_frame(&mut host, 0.016);
+    assert_eq!(runtime.store().overlays().len(), 1, "右键应打开菜单");
+
+    let copy_row = menu_row(&runtime, runtime.store().overlays()[0].root, "复制");
+    let center = runtime
+        .store()
+        .get(copy_row)
+        .expect("复制项存在")
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(center.x, center.y);
+    runtime.pointer_up(center.x, center.y);
+    runtime.run_frame(&mut host, 0.016);
+    assert_eq!(host.clipboard.as_deref(), None, "无选区不应复制");
+    assert_eq!(
+        runtime.store().overlays().len(),
+        1,
+        "禁用项点击后菜单保持打开"
+    );
+}
+
+/// 会话页运行时：终端里有 `bytes` 输出，已跑两帧完成布局。
+fn session_runtime(bytes: &[u8]) -> (Arc<Mutex<Shared>>, Runtime, NoHost) {
+    let shared = Arc::new(Mutex::new(Shared {
+        screen: Screen::Session,
+        width: 640.0,
+        height: 400.0,
+        status: "term | 80×24".to_owned(),
+        dialog_open: false,
+        ..Shared::default()
+    }));
+    if let Ok(mut shared) = shared.lock() {
+        seed_session(&mut shared, Screen::Session, "term");
+        let terminal = Arc::clone(&shared.sessions[0].terminal);
+        terminal.lock().expect("终端锁").advance(bytes);
+    }
+    let (actions, _rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::new(Arc::clone(&shared), actions));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+    (shared, runtime, host)
+}
+
+fn terminal_bounds(runtime: &Runtime) -> weaveui::geom::Rect {
+    let image = find_terminal_image(runtime.store(), runtime.store().root()).expect("终端画面");
+    runtime
+        .store()
+        .get(image)
+        .expect("图像存在")
+        .layout()
+        .bounds()
+}
+
+/// 在终端首行拖过 `want` 个字符，返回选中的文本。
+fn drag_select(
+    runtime: &mut Runtime,
+    host: &mut NoHost,
+    shared: &Arc<Mutex<Shared>>,
+    bounds: weaveui::geom::Rect,
+    want: &str,
+) -> String {
+    let cell = shared
+        .lock()
+        .expect("共享状态")
+        .sessions
+        .first()
+        .map(|session| session.terminal.lock().expect("终端锁").cell_width())
+        .expect("会话存在");
+    let y = bounds.min_y() + 9.0;
+    runtime.pointer_down(bounds.min_x() + 1.0, y);
+    runtime.run_frame(host, 0.016);
+    let x = bounds.min_x() + (want.chars().count() as f64 - 0.5) * cell;
+    runtime.pointer_move(x, y);
+    runtime.run_frame(host, 0.016);
+    runtime.pointer_up(x, y);
+    runtime.run_frame(host, 0.016);
+
+    let text = shared
+        .lock()
+        .expect("共享状态")
+        .sessions
+        .first()
+        .expect("会话存在")
+        .terminal
+        .lock()
+        .expect("终端锁")
+        .selection_text();
+    assert_eq!(text, want, "拖选文本不符");
+    text
+}
+
+/// 菜单里文本为 `label` 的那一行（行根参与命中，文本本身不参与）。
+fn menu_row(runtime: &Runtime, menu: Element, label: &str) -> Element {
+    let text = find_exact_text_node(runtime.store(), menu, label).expect("菜单项文本");
+    runtime
+        .store()
+        .parent_of(text)
+        .expect("菜单项文本应有行父节点")
 }
 
 /// 视觉探针：设置 `LIETERM_PROBE_PNG=1` 时导出会话画面截图。
@@ -453,14 +1011,29 @@ fn terminal_probe_png() {
         height: 400.0,
         status: "probe | 80×24".to_owned(),
         dialog_open: false,
+        folders: vec!["服务器".to_owned()],
+        saved: vec![
+            saved_session("prod", "服务器", 1, "example.com"),
+            saved_session("pwsh", "", 0, "pwsh"),
+        ],
+
         ..Shared::default()
     }));
-    if let Ok(mut shared) = shared.lock()
-        && shared.screen == Screen::Session
-        && shared.active.is_none()
     {
-        let (screen, title) = (shared.screen, shared.label.clone());
-        seed_session(&mut shared, screen, &title);
+        let mut shared = shared.lock().expect("共享状态");
+        if shared.screen == Screen::Session && shared.active.is_none() {
+            let (screen, title) = (shared.screen, shared.label.clone());
+            seed_session(&mut shared, screen, &title);
+        }
+        // 探针里放一点真实输出 + 一段选区，用来核对光标与高亮对齐。
+        if let Some(session) = shared.sessions.first() {
+            let mut terminal = session.terminal.lock().expect("终端锁");
+            terminal.advance(b"$ echo hello\r\nhello\r\n$ ");
+            let end = terminal.position_at(4.0 * 8.4 + 1.0, 19.0 + 9.0);
+            let start = terminal.position_at(0.0, 0.0);
+            terminal.begin_selection(start);
+            terminal.extend_selection(end);
+        }
     }
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);

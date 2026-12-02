@@ -1,22 +1,24 @@
 //! 终端 UI 的 retained 实现：`Root` 直接持句柄写 DOM，状态由 `tick` 从 `Shared` 取变化时同步。
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::Instant;
 
 use weaveui::dom::{
-    AlignItems, Element, EventFlow, FontSpec, Length, NodeData, OverlaySpec, PointerButton,
-    PointerEvents, RawCommand, Style, UiEvent, UiEventKind,
+    AlignItems, Element, EventFlow, FontSpec, Length, OverlaySpec, PointerButton, PointerEvents,
+    RawCommand, Style, UiEvent, UiEventKind,
 };
 use weaveui::geom::{Color, Edges};
-use weaveui::markup::{Built, CustomWidget, ListBinder, RowView};
+use weaveui::markup::{Built, CustomWidget};
 use weaveui::widget::{
     BgToken, Component, Ctx, MenuBar, MenuBarAction, MenuItem, MenuItemAction, OverlayHandle, Row,
-    Shade, Text, TextToken,
+    Shade, TextToken, Tree, TreeAction, TreeNode,
 };
 
 use crate::app::{
-    SHELLS, SavedSession, Screen, SessionId, SessionKind, Shared, UiAction, save_saved_sessions,
+    SHELLS, SavedSession, Screen, SessionId, SessionKind, SftpState, Shared, UiAction,
+    save_saved_folders, save_saved_sessions,
 };
 use crate::{keys, sftp};
 
@@ -34,49 +36,204 @@ const MENUS: &[(&str, &[&str])] = &[
     ("帮助", &["关于"]),
 ];
 
+/// 连接对话框里“不放进任何文件夹”的选项名。
+const ROOT_FOLDER_LABEL: &str = "（根目录）";
+
 /// 连接对话框：浮层句柄 + XML 物化结果。
 struct DialogUi {
     handle: OverlayHandle,
     view: Built,
 }
 
-/// SFTP 侧边栏：固定控件节点 + 目录行绑定。
+/// SFTP 侧边栏：远端树 + 已展开目录（懒加载）。
 struct SftpUi {
-    rows: ListBinder<SftpRowView>,
-    hovered: Option<Element>,
-    selected: Option<usize>,
-    last_signature: String,
+    tree: Tree,
+    ids: TreeIds,
+    /// id → （远端完整路径, 是否目录），命中与选中都靠它反查。
+    rows: Vec<(u64, String, bool)>,
+    expanded: HashSet<String>,
 }
 
-/// SFTP 目录行：按 key 复用的行视图。
-struct SftpRowView {
-    root: Element,
-    label: Text,
+/// 树 id 发号：同一业务 key 在重建前后拿到同一个 id（展开态 / 选中项靠它保持）。
+#[derive(Default)]
+struct TreeIds {
+    map: HashMap<String, u64>,
+    next: u64,
 }
 
-impl RowView for SftpRowView {
-    fn root(&self) -> Element {
-        self.root
+impl TreeIds {
+    fn id(&mut self, key: String) -> u64 {
+        if let Some(id) = self.map.get(&key) {
+            return *id;
+        }
+        self.next += 1;
+        let id = self.next;
+        self.map.insert(key, id);
+        id
+    }
+
+    fn get(&self, key: &str) -> Option<u64> {
+        self.map.get(key).copied()
     }
 }
 
-/// 左侧栏：XML 视图 + 已保存会话绑定 + 当前会话行文本。
+/// 左侧栏：XML 视图 + 会话树 + 当前会话行文本。
 struct SidebarUi {
     view: Built,
-    saved: ListBinder<SavedRowView>,
-    session_text: Text,
+    sessions: SessionTree,
 }
 
-/// 已保存会话行：按 key 复用的行视图。
-struct SavedRowView {
-    root: Element,
-    name: Text,
-    detail: Text,
+/// 会话树里一行的业务身份。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SessionNode {
+    Folder(String),
+    /// 会话以名称为唯一键（保存逻辑按名去重）。
+    Session(String),
 }
 
-impl RowView for SavedRowView {
-    fn root(&self) -> Element {
-        self.root
+/// 侧栏会话树：树句柄 + 行身份表 + 稳定 id 发号。
+///
+/// id 只在这一棵树内有效；树重建时整份一起换掉，展开态也随之重置。
+struct SessionTree {
+    tree: Tree,
+    ids: TreeIds,
+    rows: Vec<(u64, SessionNode)>,
+}
+
+impl SessionTree {
+    fn build(cx: &mut Ctx<'_>, parent: Element) -> Self {
+        let tree = Tree::build(cx, parent, Vec::new());
+        cx.edit_layout(tree.root, |layout| {
+            layout.width = Length::Auto;
+            layout.height = Length::Auto;
+            layout.flex_grow = 1.0;
+        });
+        Self {
+            tree,
+            ids: TreeIds::default(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// 同一业务身份在树重建前后拿到同一个 id（展开态 / 选中项靠它保持）。
+    fn id_for(&mut self, is_folder: bool, key: &str) -> u64 {
+        self.ids
+            .id(format!("{}:{key}", if is_folder { 'f' } else { 's' }))
+    }
+
+    /// 命中的行（叶子文本不参与命中，目标就是行根）。
+    fn hit(&self, node: Element) -> Option<(u64, SessionNode)> {
+        self.rows
+            .iter()
+            .find(|(id, _)| self.tree.row_of(*id) == Some(node))
+            .cloned()
+    }
+
+    /// 用当前保存记录与文件夹重建整棵树。
+    fn sync(&mut self, saved: &[SavedSession], folders: &[String]) {
+        let mut nodes = Vec::new();
+        let mut rows = Vec::new();
+        for folder in folders {
+            let mut children = Vec::new();
+            for session in saved.iter().filter(|session| session.folder == *folder) {
+                let id = self.id_for(false, &session.name);
+                children.push(TreeNode::leaf(id, session_label(session)));
+                rows.push((id, SessionNode::Session(session.name.clone())));
+            }
+            let id = self.id_for(true, folder);
+            nodes.push(TreeNode::branch(id, folder.clone(), children));
+            rows.push((id, SessionNode::Folder(folder.clone())));
+        }
+        for session in saved
+            .iter()
+            .filter(|session| session.folder.is_empty() || !folders.contains(&session.folder))
+        {
+            let id = self.id_for(false, &session.name);
+            nodes.push(TreeNode::leaf(id, session_label(session)));
+            rows.push((id, SessionNode::Session(session.name.clone())));
+        }
+        self.rows = rows;
+        self.tree.set_nodes(nodes);
+    }
+}
+
+/// 树行 / 连接摘要用的会话显示名：没起名时退回主机名。
+fn session_label(session: &SavedSession) -> String {
+    if session.name.is_empty() {
+        session.host.clone()
+    } else {
+        session.name.clone()
+    }
+}
+
+impl SftpUi {
+    fn build(cx: &mut Ctx<'_>, parent: Element) -> Self {
+        let tree = Tree::build(cx, parent, Vec::new());
+        cx.edit_layout(tree.root, |layout| {
+            layout.width = Length::Auto;
+            layout.height = Length::Auto;
+            layout.flex_grow = 1.0;
+        });
+        Self {
+            tree,
+            ids: TreeIds::default(),
+            rows: Vec::new(),
+            expanded: HashSet::new(),
+        }
+    }
+
+    /// 命中的树行（叶子文本不参与命中，目标就是行根）。
+    fn hit(&self, node: Element) -> Option<(u64, String, bool)> {
+        self.rows
+            .iter()
+            .find(|(id, _, _)| self.tree.row_of(*id) == Some(node))
+            .cloned()
+    }
+
+    fn row(&self, id: u64) -> Option<(String, bool)> {
+        self.rows
+            .iter()
+            .find(|(row, _, _)| *row == id)
+            .map(|(_, path, is_dir)| (path.clone(), *is_dir))
+    }
+
+    /// 用已加载的目录缓存重建远端树；未加载的目录显示为可展开的懒分支。
+    fn sync(&mut self, state: &SftpState) {
+        if state.path.is_empty() {
+            self.rows.clear();
+            self.tree.set_nodes(Vec::new());
+            return;
+        }
+        let mut rows = Vec::new();
+        let node = self.dir_node(state, &state.path, state.path.clone(), &mut rows);
+        self.rows = rows;
+        self.tree.set_nodes(vec![node]);
+    }
+
+    fn dir_node(
+        &mut self,
+        state: &SftpState,
+        path: &str,
+        label: String,
+        rows: &mut Vec<(u64, String, bool)>,
+    ) -> TreeNode {
+        let id = self.ids.id(path.to_owned());
+        rows.push((id, path.to_owned(), true));
+        let Some(entries) = state.entries_of(path) else {
+            return TreeNode::lazy(id, label);
+        };
+        let mut children = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let child = sftp::join_remote(path, &entry.name);
+            if entry.is_dir {
+                children.push(self.dir_node(state, &child, entry.name.clone(), rows));
+            } else {
+                let child_id = self.ids.id(child.clone());
+                rows.push((child_id, child, false));
+                children.push(TreeNode::leaf(child_id, entry.name.clone()));
+            }
+        }
+        TreeNode::branch(id, label, children)
     }
 }
 
@@ -96,7 +253,6 @@ struct TerminalSurface {
     root: Element,
     view: Built,
     tabs: Vec<(Element, SessionId)>,
-    tab_new: Element,
     context_menu_local: MenuItem,
     context_menu_ssh: MenuItem,
     context_target: Option<SessionId>,
@@ -108,6 +264,10 @@ pub struct Root {
     actions: std_mpsc::Sender<UiAction>,
 
     session_name: String,
+    /// 会话归属的文件夹（对话框里选；索引 0 表示根级）。
+    folder: usize,
+    /// 侧栏「新建文件夹」输入框的当前文本。
+    folder_name: String,
     host: String,
     port: String,
     user: String,
@@ -129,7 +289,6 @@ pub struct Root {
 
     command: String,
     last_screen: Screen,
-    last_sftp_open: bool,
     last_sidebar_open: bool,
     last_sidebar_tab: usize,
     last_saved_rev: u64,
@@ -139,6 +298,10 @@ pub struct Root {
     last_width: f64,
     last_height: f64,
     last_click: Option<(Element, Instant)>,
+    /// 侧栏会话树里展开着的文件夹名：body 重建后按名字恢复。
+    expanded_folders: Vec<String>,
+    /// 最近一次同步到 SFTP 树的版本号（后台事件递增）。
+    last_sftp_rev: u64,
 }
 
 impl Root {
@@ -149,6 +312,8 @@ impl Root {
             shared,
             actions,
             session_name: String::new(),
+            folder: 0,
+            folder_name: String::new(),
             host: String::new(),
             port: "22".to_owned(),
             user: String::new(),
@@ -168,7 +333,6 @@ impl Root {
             sftp: None,
             command: String::new(),
             last_screen: Screen::Idle,
-            last_sftp_open: false,
             last_sidebar_open: false,
             last_sidebar_tab: 0,
             last_saved_rev: 0,
@@ -178,6 +342,8 @@ impl Root {
             last_width: 0.0,
             last_height: 0.0,
             last_click: None,
+            expanded_folders: Vec::new(),
+            last_sftp_rev: 0,
         }
     }
 
@@ -288,8 +454,19 @@ impl Root {
         } else {
             self.session_name.trim().to_owned()
         };
+        let folder = if self.folder == 0 {
+            String::new()
+        } else {
+            let folders = self
+                .shared
+                .lock()
+                .map(|shared| shared.folders.clone())
+                .unwrap_or_default();
+            folders.get(self.folder - 1).cloned().unwrap_or_default()
+        };
         let session = SavedSession {
             name: name.clone(),
+            folder,
             kind: if self.tab == 0 { 0 } else { 1 },
             host: if self.tab == 0 {
                 resolve_shell(SHELLS[self.shell.min(SHELLS.len() - 1)].1)
@@ -340,6 +517,56 @@ impl Root {
                 rows: 24,
             };
             let _ = self.actions.send(UiAction::OpenSsh { options });
+        }
+    }
+
+    /// 树行只带会话名：连接时按名字回查下标，避免结点顺序变化后再去对下标。
+    fn connect_saved_named(&mut self, name: &str) {
+        let index = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|shared| shared.saved.iter().position(|item| item.name == name));
+        if let Some(index) = index {
+            self.connect_saved(index);
+        }
+    }
+
+    /// 记录文件夹的展开态（行点击与箭头点击两条路都要经过这里）。
+    fn toggle_expanded_folder(&mut self, name: String) {
+        if self.expanded_folders.contains(&name) {
+            self.expanded_folders.retain(|item| item != &name);
+        } else {
+            self.expanded_folders.push(name);
+        }
+    }
+
+    /// 用侧栏输入框里的名字新建文件夹；同名直接忽略。
+    fn create_folder(&mut self, cx: &mut Ctx<'_>) {
+        let name = self.folder_name.trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let created = {
+            let Ok(mut shared) = self.shared.lock() else {
+                return;
+            };
+            if crate::app::add_folder(&mut shared.folders, &name) {
+                shared.saved_rev += 1;
+                let _ = save_saved_folders(&shared.folders);
+                true
+            } else {
+                false
+            }
+        };
+        if !created {
+            return;
+        }
+        self.folder_name.clear();
+        if let Some(sidebar) = self.sidebar_ui.as_mut()
+            && let Some(field) = sidebar.view.control_mut("folder_name")
+        {
+            field.set_str(cx, "");
         }
     }
 
@@ -414,14 +641,21 @@ impl Root {
             "EditCommand" => {
                 self.command = value.unwrap_or_default().to_owned();
             }
+            "EditFolderName" => {
+                self.folder_name = value.unwrap_or_default().to_owned();
+            }
+            "NewFolder" => self.create_folder(cx),
+            "PickFolder" => {
+                self.folder = index.unwrap_or(0);
+            }
             "SendCommand" => {
                 let text = self.command.clone();
                 self.send_text(&text, true);
                 self.command.clear();
-                if let Some(shell) = self.shell_view.as_mut() {
-                    if let Some(field) = shell.control_mut("command") {
-                        field.set_str(cx, "");
-                    }
+                if let Some(shell) = self.shell_view.as_mut()
+                    && let Some(field) = shell.control_mut("command")
+                {
+                    field.set_str(cx, "");
                 }
             }
             "MacroClear" | "MacroDate" | "MacroHelp" => {
@@ -433,10 +667,10 @@ impl Root {
                 self.send_text(text, true);
             }
             "SwitchSidebarTab" => {
-                if let Some(index) = index {
-                    if let Ok(mut shared) = self.shared.lock() {
-                        shared.sidebar_tab = index;
-                    }
+                if let Some(index) = index
+                    && let Ok(mut shared) = self.shared.lock()
+                {
+                    shared.sidebar_tab = index;
                 }
             }
             "SwitchDialogTab" => {
@@ -448,10 +682,10 @@ impl Root {
             "PickShell" => {
                 if let Some(index) = index {
                     self.shell = index;
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        if let Some(select) = dialog.view.control_mut("shell") {
-                            select.choose(cx, Some(index));
-                        }
+                    if let Some(dialog) = self.dialog.as_mut()
+                        && let Some(select) = dialog.view.control_mut("shell")
+                    {
+                        select.choose(cx, Some(index));
                     }
                     self.refresh_dialog_summary(cx);
                 }
@@ -489,77 +723,21 @@ impl Root {
             "DismissDialog" => self.close_dialog(cx),
             "SaveSession" => self.save_current_session(),
             "Connect" => self.connect(),
-            "SetSftpPath" => {
-                if let (Some(value), Ok(mut shared)) = (value, self.shared.lock()) {
-                    shared.sftp.path = value.to_owned();
-                }
-            }
-            "SetSftpLocal" => {
-                if let (Some(value), Ok(mut shared)) = (value, self.shared.lock()) {
-                    shared.sftp.local_path = value.to_owned();
-                }
-            }
             "SftpUp" => {
                 let path = self.sftp_path();
-                let _ = self
-                    .actions
-                    .send(UiAction::SftpAction(sftp::SftpAction::List(sftp::parent_path(
-                        &path,
-                    ))));
-            }
-            "SftpRefresh" | "SftpEnter" => {
-                let path = self.sftp_path();
-                let _ = self
-                    .actions
-                    .send(UiAction::SftpAction(sftp::SftpAction::List(path)));
-            }
-            "SftpUpload" => {
-                let path = self.sftp_path();
-                let local = self
-                    .shared
-                    .lock()
-                    .map(|shared| shared.sftp.local_path.clone())
-                    .unwrap_or_default();
-                if !local.is_empty() {
-                    let name = std::path::Path::new(&local)
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "upload".to_owned());
-                    let _ = self.actions.send(UiAction::SftpAction(sftp::SftpAction::Upload {
-                        local,
-                        remote: sftp::join_remote(&path, &name),
-                    }));
+                let parent = sftp::parent_path(&path);
+                if parent != path {
+                    if let Some(sftp) = self.sftp.as_mut() {
+                        sftp.expanded.clear();
+                    }
+                    let _ = self
+                        .actions
+                        .send(UiAction::SftpAction(sftp::SftpAction::Open(parent)));
                 }
             }
-            "SftpDownload" => {
-                let shared = self.shared.lock().expect("shared lock");
-                let Some(index) = shared.sftp.selected else {
-                    return true;
-                };
-                let Some(entry) = shared.sftp.entries.get(index).cloned() else {
-                    return true;
-                };
-                if entry.is_dir {
-                    return true;
-                }
-                let remote = sftp::join_remote(&shared.sftp.path, &entry.name);
-                let local = if shared.sftp.local_path.is_empty() {
-                    default_local_path(&entry.name)
-                } else {
-                    shared.sftp.local_path.clone()
-                };
-                drop(shared);
-                let _ = self
-                    .actions
-                    .send(UiAction::SftpAction(sftp::SftpAction::Download { remote, local }));
-            }
-            "SftpClosePanel" => {
-                if let Ok(mut shared) = self.shared.lock() {
-                    shared.sftp.open = false;
-                    shared.sftp.notice.clear();
-                }
-                let _ = self.actions.send(UiAction::SftpClose);
-            }
+            "SftpUploadFile" => self.sftp_pick_upload(false),
+            "SftpUploadDir" => self.sftp_pick_upload(true),
+            "SftpDownload" => self.sftp_download(),
             _ => return false,
         }
         true
@@ -570,6 +748,152 @@ impl Root {
             .lock()
             .map(|shared| shared.sftp.path.clone())
             .unwrap_or_default()
+    }
+
+    fn set_sftp_notice(&self, message: impl Into<String>) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.sftp.notice = message.into();
+            shared.sftp.rev += 1;
+        }
+    }
+
+    /// 展开 / 收起远端目录；首次展开时按需拉取子项。
+    fn sftp_toggle(&mut self, id: u64, cx: &mut Ctx<'_>) {
+        let Some((path, is_dir)) = self.sftp.as_ref().and_then(|sftp| sftp.row(id)) else {
+            return;
+        };
+        if !is_dir {
+            return;
+        }
+        let loaded = self
+            .shared
+            .lock()
+            .is_ok_and(|shared| shared.sftp.listings.contains_key(&path));
+        let opened = {
+            let Some(sftp) = self.sftp.as_mut() else {
+                return;
+            };
+            sftp.tree.toggle(cx, id);
+            if sftp.expanded.remove(&path) {
+                false
+            } else {
+                sftp.expanded.insert(path.clone());
+                true
+            }
+        };
+        if opened && !loaded {
+            let _ = self
+                .actions
+                .send(UiAction::SftpAction(sftp::SftpAction::List(path)));
+        }
+    }
+
+    /// 选中远端项（下载按它决定目标与方式）。
+    fn sftp_select(&mut self, id: u64) {
+        let Some((path, is_dir)) = self.sftp.as_ref().and_then(|sftp| sftp.row(id)) else {
+            return;
+        };
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.sftp.selected = Some((path, is_dir));
+        }
+    }
+
+    /// 原生选择框选本地文件 / 文件夹，上传到当前远端目录。
+    fn sftp_pick_upload(&mut self, folder: bool) {
+        let root = self.sftp_path();
+        if root.is_empty() {
+            self.set_sftp_notice("SFTP 尚未连接");
+            return;
+        }
+        if folder {
+            let Some(dir) = rfd::FileDialog::new()
+                .set_title("选择要上传的文件夹")
+                .pick_folder()
+            else {
+                return;
+            };
+            let Some(name) = dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+            else {
+                return;
+            };
+            let _ = self
+                .actions
+                .send(UiAction::SftpAction(sftp::SftpAction::UploadDir {
+                    local: dir.to_string_lossy().into_owned(),
+                    remote: sftp::join_remote(&root, &name),
+                }));
+            return;
+        }
+        let Some(files) = rfd::FileDialog::new()
+            .set_title("选择要上传的文件")
+            .pick_files()
+        else {
+            return;
+        };
+        for local in files {
+            let Some(name) = local
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            let _ = self
+                .actions
+                .send(UiAction::SftpAction(sftp::SftpAction::Upload {
+                    local: local.to_string_lossy().into_owned(),
+                    remote: sftp::join_remote(&root, &name),
+                }));
+        }
+    }
+
+    /// 下载选中项：文件走保存框，目录走文件夹选择框（递归下载）。
+    fn sftp_download(&mut self) {
+        let Some((remote, is_dir)) = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|shared| shared.sftp.selected.clone())
+        else {
+            self.set_sftp_notice("先在 SFTP 树里选中要下载的项");
+            return;
+        };
+        let name = remote
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("download")
+            .to_owned();
+        if is_dir {
+            let Some(dir) = rfd::FileDialog::new()
+                .set_title("选择下载到哪个文件夹")
+                .pick_folder()
+            else {
+                return;
+            };
+            let local = dir.join(&name);
+            let _ = self
+                .actions
+                .send(UiAction::SftpAction(sftp::SftpAction::DownloadDir {
+                    remote,
+                    local: local.to_string_lossy().into_owned(),
+                }));
+        } else {
+            let Some(local) = rfd::FileDialog::new()
+                .set_title("保存到")
+                .set_file_name(&name)
+                .save_file()
+            else {
+                return;
+            };
+            let _ = self
+                .actions
+                .send(UiAction::SftpAction(sftp::SftpAction::Download {
+                    remote,
+                    local: local.to_string_lossy().into_owned(),
+                }));
+        }
     }
 
     fn refresh_dialog_page(&mut self, cx: &mut Ctx<'_>, index: usize) {
@@ -610,11 +934,10 @@ impl Root {
         self.terminal_surface = None;
         self.sftp = None;
         self.sidebar_ui = None;
-        let (screen, sftp_open, sidebar_open, sidebar_tab, width, height) = {
+        let (screen, sidebar_open, sidebar_tab, width, height) = {
             let shared = self.shared.lock().expect("shared lock");
             (
                 shared.screen,
-                shared.sftp.open,
                 shared.sidebar_open,
                 shared.sidebar_tab,
                 shared.width.max(1.0),
@@ -656,7 +979,6 @@ impl Root {
             self.last_sessions_rev = shared.sessions_rev;
         }
         self.last_screen = screen;
-        self.last_sftp_open = sftp_open;
         self.last_sidebar_open = sidebar_open;
         self.last_sidebar_tab = sidebar_tab;
         self.last_width = width;
@@ -671,154 +993,41 @@ impl Root {
         }
         show_sidebar_page(cx, &mut view, tab);
 
-        let rows = ListBinder::new(view.node("sftp_list"));
-        let saved_list = view.node("saved_list");
-        let session_row = view.node("current_session");
-        let session_text = Text::build(
-            cx,
-            session_row,
-            "",
-            FontSpec {
-                size: 12.0,
-                ..FontSpec::default()
-            },
-        );
-        session_text.set_pointer_events(cx, PointerEvents::None);
+        let sftp_tree = view.node("sftp_tree");
+        let tree_host = view.node("saved_tree");
 
-        self.sidebar_ui = Some(SidebarUi {
-            view,
-            saved: ListBinder::new(saved_list),
-            session_text,
-        });
-        self.sftp = Some(SftpUi {
-            rows,
-            hovered: None,
-            selected: None,
-            last_signature: String::new(),
-        });
-        self.refresh_saved_rows(cx);
-        self.update_session_row(cx);
-        if tab == 1 {
-            self.refresh_sftp_rows(cx);
+        let sessions = SessionTree::build(cx, tree_host);
+        self.sidebar_ui = Some(SidebarUi { view, sessions });
+        self.sftp = Some(SftpUi::build(cx, sftp_tree));
+        self.refresh_saved_tree();
+        if let Some(sidebar) = &self.sidebar_ui {
+            for folder in &self.expanded_folders {
+                if let Some(id) = sidebar.sessions.ids.get(&format!("f:{folder}")) {
+                    sidebar.sessions.tree.toggle(cx, id);
+                }
+            }
         }
+        self.refresh_sftp_tree();
         root
     }
 
-    /// 当前会话行：状态变化只改颜色与文本。
-    fn update_session_row(&mut self, cx: &mut Ctx<'_>) {
-        let (screen, label) = self
-            .shared
-            .lock()
-            .map(|shared| (shared.screen, shared.label.clone()))
-            .unwrap_or((Screen::Idle, String::new()));
-        let Some(sidebar) = self.sidebar_ui.as_mut() else {
-            return;
+    /// 把保存记录 / 文件夹推给会话树；结构对齐由 `Tree` 自己完成。
+    fn refresh_saved_tree(&mut self) {
+        let (saved, folders) = {
+            let Ok(shared) = self.shared.lock() else {
+                return;
+            };
+            (shared.saved.clone(), shared.folders.clone())
         };
-        let row = sidebar.view.node("current_session");
-        let active = screen == Screen::Session;
-        let row_bg = if active {
-            cx.theme().bg(BgToken::ComponentActive)
-        } else {
-            cx.theme().bg(BgToken::ContainerHover)
-        };
-        let border = if active {
-            Edges::new(2.0, 0.0, 0.0, 0.0)
-        } else {
-            Edges::all(0.0)
-        };
-        let border_color = cx.theme().brand(Shade::Base);
-        let text_color = cx.theme().text(TextToken::Primary);
-        cx.edit_layout(row, |layout| layout.border = border);
-        cx.edit_visual(row, |visual| {
-            visual.background = row_bg;
-            visual.border_color = border_color;
-            visual.color = text_color;
-            visual.cursor = weaveui::dom::Cursor::Pointer;
-        });
-        let name = if label.is_empty() {
-            match screen {
-                Screen::Idle => "本地终端（未连接）".to_owned(),
-                Screen::Connecting => "正在连接…".to_owned(),
-                Screen::Session => "当前会话".to_owned(),
-                Screen::Failed => "连接失败".to_owned(),
-            }
-        } else {
-            label
-        };
-        sidebar.session_text.set_text(cx, name);
-    }
-
-    /// 已保存会话按 key 对齐：数据变化只改行内文本，不重建整列。
-    fn refresh_saved_rows(&mut self, cx: &mut Ctx<'_>) {
-        let Some(sidebar) = self.sidebar_ui.as_mut() else {
-            return;
-        };
-        let saved = self
-            .shared
-            .lock()
-            .map(|shared| shared.saved.clone())
-            .unwrap_or_default();
-        let row_bg = cx.theme().bg(BgToken::ContainerHover);
-        let row_padding = Edges::new(0.0, 8.0, 0.0, 8.0);
-        sidebar.saved.sync(
-            cx,
-            &saved,
-            |session| session.name.clone(),
-            |cx, parent| {
-                let root = cx.create_child(parent, NodeData::Div);
-                cx.edit_layout(root, |layout| {
-                    layout.direction = weaveui::dom::FlexDirection::Column;
-                    layout.height = Length::px(36.0);
-                    layout.padding = row_padding;
-                });
-                cx.edit_visual(root, |visual| {
-                    visual.background = row_bg;
-                    visual.cursor = weaveui::dom::Cursor::Pointer;
-                });
-                let name = Text::build(
-                    cx,
-                    root,
-                    "",
-                    FontSpec {
-                        size: 12.0,
-                        ..FontSpec::default()
-                    },
-                );
-                name.set_pointer_events(cx, PointerEvents::None);
-                let detail = Text::build(
-                    cx,
-                    root,
-                    "",
-                    FontSpec {
-                        size: 10.0,
-                        ..FontSpec::default()
-                    },
-                );
-                detail.set_pointer_events(cx, PointerEvents::None);
-                SavedRowView { root, name, detail }
-            },
-            |row, cx, session| {
-                let label = if session.name.is_empty() {
-                    session.host.clone()
-                } else {
-                    session.name.clone()
-                };
-                let detail = if session.kind == 0 {
-                    "本地终端".to_owned()
-                } else {
-                    format!("{}@{}:{}", session.user, session.host, session.port)
-                };
-                row.name.set_text(cx, label);
-                row.detail.set_text(cx, detail);
-            },
-        );
+        if let Some(sidebar) = self.sidebar_ui.as_mut() {
+            sidebar.sessions.sync(&saved, &folders);
+        }
     }
 
     fn build_terminal(&self, cx: &mut Ctx<'_>, parent: Element) -> TerminalSurface {
         let built = weaveui::markup::build_in(cx, parent, TERMINAL_XML);
         let root = built.root();
         let tab_items = built.node("tab_items");
-        let tab_new = built.node("tab_new");
 
         let sessions = self
             .shared
@@ -900,106 +1109,22 @@ impl Root {
             root,
             view: built,
             tabs,
-            tab_new,
             context_menu_local,
             context_menu_ssh,
             context_target: None,
         }
     }
 
-    /// SFTP 目录项按 key 对齐：路径 / 选中变化只改行内文本与底色。
-    fn refresh_sftp_rows(&mut self, cx: &mut Ctx<'_>) {
-        let state = self.shared.lock().expect("shared lock").sftp.clone();
-        let signature = format!(
-            "{}|{}|{:?}|{}",
-            state.path,
-            state.entries.len(),
-            state.selected,
-            state.notice
-        );
-        let Some(sftp) = self.sftp.as_mut() else {
-            return;
-        };
-        if signature == sftp.last_signature {
-            return;
+    /// 把远端目录缓存推给 SFTP 树；未加载的目录显示成可展开的懒分支。
+    fn refresh_sftp_tree(&mut self) {
+        let state = self
+            .shared
+            .lock()
+            .map(|shared| shared.sftp.clone())
+            .unwrap_or_default();
+        if let Some(sftp) = self.sftp.as_mut() {
+            sftp.sync(&state);
         }
-        sftp.last_signature = signature;
-        sftp.selected = state.selected;
-
-        if let Some(sidebar) = self.sidebar_ui.as_mut() {
-            if let Some(field) = sidebar.view.control_mut("sftp_path") {
-                field.set_str(cx, &state.path);
-            }
-            if let Some(field) = sidebar.view.control_mut("sftp_local") {
-                field.set_str(cx, &state.local_path);
-            }
-            if let Some(notice) = sidebar.view.control_mut("sftp_notice") {
-                notice.set_text(cx, &state.notice);
-            }
-        }
-
-        let sftp = self.sftp.as_mut().expect("侧边栏存在");
-        let selected_bg = cx.theme().brand(Shade::Base);
-        let hover_bg = cx.theme().bg(BgToken::ContainerHover);
-        let row_color = cx.theme().text(TextToken::Primary);
-        let selected = state.selected;
-        let hovered = sftp.hovered;
-        let entries: Vec<(usize, &crate::app::SftpEntry)> =
-            state.entries.iter().enumerate().take(100).collect();
-        sftp.rows.sync(
-            cx,
-            &entries,
-            |(_, entry)| entry.name.clone(),
-            |cx, parent| {
-                let root = cx.create_child(parent, NodeData::Div);
-                cx.edit_layout(root, |layout| {
-                    layout.direction = weaveui::dom::FlexDirection::Row;
-                    layout.align_items = AlignItems::Center;
-                    layout.height = Length::px(22.0);
-                    layout.padding = Edges::new(0.0, 6.0, 0.0, 6.0);
-                });
-                cx.edit_visual(root, |visual| visual.cursor = weaveui::dom::Cursor::Pointer);
-                let label = Text::build(
-                    cx,
-                    root,
-                    "",
-                    FontSpec {
-                        size: 12.0,
-                        ..FontSpec::default()
-                    },
-                );
-                label.set_pointer_events(cx, PointerEvents::None);
-                SftpRowView { root, label }
-            },
-            |row, cx, (index, entry)| {
-                let text = if *index == 0 {
-                    "..".to_owned()
-                } else {
-                    let suffix = if entry.is_dir {
-                        "/".to_owned()
-                    } else {
-                        format!("  {}", entry.size)
-                    };
-                    format!("{}{}", entry.name, suffix)
-                };
-                row.label.set_text(cx, text);
-                let background = if selected == Some(*index) {
-                    selected_bg
-                } else if hovered == Some(row.root) {
-                    hover_bg
-                } else {
-                    Color::TRANSPARENT
-                };
-                cx.edit_visual(row.root, |visual| {
-                    visual.background = background;
-                    visual.color = if selected == Some(*index) {
-                        Color::WHITE
-                    } else {
-                        row_color
-                    };
-                });
-            },
-        );
     }
 
     fn open_dialog(&mut self, cx: &mut Ctx<'_>) {
@@ -1016,11 +1141,27 @@ impl Root {
             .map(|(name, _)| *name)
             .collect::<Vec<_>>()
             .join(",");
-        let xml = DIALOG_XML.replace("__SHELL_ITEMS__", &shell_items);
+        let folders = self
+            .shared
+            .lock()
+            .map(|shared| shared.folders.clone())
+            .unwrap_or_default();
+        let folder_items = std::iter::once(ROOT_FOLDER_LABEL.to_owned())
+            .chain(folders.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(",");
+        let xml = DIALOG_XML
+            .replace("__SHELL_ITEMS__", &shell_items)
+            .replace("__FOLDER_ITEMS__", &folder_items);
         let mut view = weaveui::markup::build_in(cx, handle.root, &xml);
 
         if let Some(tabs) = view.control_mut("dialog_tabs") {
             tabs.choose(cx, Some(self.tab));
+        }
+        if let Some(select) = view.control_mut("folder") {
+            let selected = self.folder.min(folders.len());
+            self.folder = selected;
+            select.choose(cx, Some(selected));
         }
         for (id, value) in [
             ("local_name", &self.session_name),
@@ -1040,12 +1181,7 @@ impl Root {
         }
         show_dialog_page(cx, &mut view, self.tab);
         update_dialog_summary(
-            cx,
-            &mut view,
-            self.shell,
-            &self.host,
-            &self.user,
-            &self.port,
+            cx, &mut view, self.shell, &self.host, &self.user, &self.port,
         );
         update_dialog_error(cx, &mut view, &self.shared);
 
@@ -1057,48 +1193,6 @@ impl Root {
         if let Some(dialog) = self.dialog.take() {
             cx.close_overlay(dialog.handle);
         }
-    }
-
-    fn sftp_click(&mut self, node: Element) -> bool {
-        let Some(sftp) = &self.sftp else {
-            return false;
-        };
-        let Some((index, _)) = sftp
-            .rows
-            .lookup(node, |row, node| (row.root == node).then_some(()))
-        else {
-            return false;
-        };
-        let state = {
-            let shared = self.shared.lock().expect("shared lock");
-            if shared.screen != Screen::Session || !shared.sftp.open {
-                return false;
-            }
-            shared.sftp.clone()
-        };
-        let Some(entry) = state.entries.get(index).cloned() else {
-            return false;
-        };
-        let action = if index == 0 {
-            Some(sftp::SftpAction::List(sftp::parent_path(&state.path)))
-        } else if entry.is_dir {
-            Some(sftp::SftpAction::List(sftp::join_remote(
-                &state.path,
-                &entry.name,
-            )))
-        } else {
-            if let Ok(mut shared) = self.shared.lock() {
-                shared.sftp.selected = Some(index);
-                if shared.sftp.local_path.is_empty() {
-                    shared.sftp.local_path = default_local_path(&entry.name);
-                }
-            }
-            None
-        };
-        if let Some(action) = action {
-            let _ = self.actions.send(UiAction::SftpAction(action));
-        }
-        true
     }
 
     fn handle_key(&self, command: &RawCommand) -> bool {
@@ -1164,65 +1258,37 @@ impl Component for Root {
             ..
         } = &event.kind
         {
+            let hit = self
+                .sidebar_ui
+                .as_ref()
+                .and_then(|sidebar| sidebar.sessions.hit(event.target));
             let now = Instant::now();
             let double = self.last_click.is_some_and(|(node, at)| {
                 node == event.target && now.duration_since(at).as_millis() < 400
             });
             self.last_click = Some((event.target, now));
-            if double {
-                let index = self.sidebar_ui.as_ref().and_then(|sidebar| {
-                    sidebar
-                        .saved
-                        .lookup(event.target, |row, node| (row.root == node).then_some(()))
-                        .map(|(index, _)| index)
-                });
-                if let Some(index) = index {
-                    self.connect_saved(index);
-                    return EventFlow::Handled;
+            if let Some((id, node)) = hit {
+                match node {
+                    // 文件夹行：单击即展开 / 收起（箭头由控件自己处理）。
+                    SessionNode::Folder(name) if !double => {
+                        if let Some(sidebar) = &self.sidebar_ui {
+                            sidebar.sessions.tree.toggle(cx, id);
+                        }
+                        self.toggle_expanded_folder(name);
+                        return EventFlow::Handled;
+                    }
+                    // 会话行：双击连接。
+                    SessionNode::Session(name) if double => {
+                        self.connect_saved_named(&name);
+                        return EventFlow::Handled;
+                    }
+                    _ => {}
                 }
             }
-        }
-        if let UiEventKind::PointerEnter { .. } | UiEventKind::PointerLeave { .. } = &event.kind
-            && let Some(sftp) = &mut self.sftp
-        {
-            let next = if matches!(event.kind, UiEventKind::PointerEnter { .. }) {
-                sftp.rows
-                    .lookup(event.target, |row, node| (row.root == node).then_some(row.root))
-                    .map(|(_, root)| root)
-            } else {
-                None
-            };
-            if next != sftp.hovered {
-                sftp.hovered = next;
-                let selected = sftp.selected;
-                let selected_bg = cx.theme().brand(Shade::Base);
-                let hover_bg = cx.theme().bg(BgToken::ContainerHover);
-                let row_color = cx.theme().text(TextToken::Primary);
-                let count = sftp.rows.len();
-                let mut rows = Vec::with_capacity(count);
-                for index in 0..count {
-                    if let Some(row) = sftp.rows.row(index) {
-                        rows.push((index, row.root));
-                    }
-                }
-                for (index, root) in rows {
-                    let background = if selected == Some(index) {
-                        selected_bg
-                    } else if sftp.hovered == Some(root) {
-                        hover_bg
-                    } else {
-                        Color::TRANSPARENT
-                    };
-                    let color = if selected == Some(index) {
-                        Color::WHITE
-                    } else {
-                        row_color
-                    };
-                    cx.edit_visual(root, |visual| {
-                        visual.background = background;
-                        visual.color = color;
-                    });
-                }
+            // SFTP 树：目录行单击展开 / 收起（子项按需拉取）。
+            let sftp_hit = self.sftp.as_ref().and_then(|sftp| sftp.hit(event.target));
+            if let Some((id, _, true)) = sftp_hit {
+                self.sftp_toggle(id, cx);
                 return EventFlow::Handled;
             }
         }
@@ -1311,13 +1377,6 @@ impl Component for Root {
             return true;
         }
 
-        let RawCommand::Click { key: Some(key), .. } = command else {
-            return false;
-        };
-
-        if self.sftp_click(*key) {
-            return true;
-        }
         false
     }
 
@@ -1325,12 +1384,45 @@ impl Component for Root {
         &mut self,
         from: weaveui::dom::WidgetId,
         action: &mut dyn std::any::Any,
-        _cx: &mut Ctx<'_>,
+        cx: &mut Ctx<'_>,
     ) -> bool {
         if let Some(MenuBarAction::Selected { menu, item }) = action.downcast_ref::<MenuBarAction>()
         {
             self.on_menu(*menu, *item);
             return true;
+        }
+        let sessions_from = self
+            .sidebar_ui
+            .as_ref()
+            .map(|sidebar| sidebar.sessions.tree.handle(cx).id);
+        let sftp_from = self.sftp.as_ref().map(|sftp| sftp.tree.handle(cx).id);
+        if let Some(tree_action) = action.downcast_ref::<TreeAction>() {
+            match tree_action {
+                TreeAction::Toggled(id) if sessions_from == Some(from) => {
+                    // 记住展开的文件夹：body 重建（新建标签 / 缩放）后要按名字回放。
+                    let folder = self.sidebar_ui.as_ref().and_then(|sidebar| {
+                        sidebar
+                            .sessions
+                            .rows
+                            .iter()
+                            .find(|(row, _)| row == id)
+                            .map(|(_, node)| node.clone())
+                    });
+                    if let Some(SessionNode::Folder(name)) = folder {
+                        self.toggle_expanded_folder(name);
+                    }
+                    return true;
+                }
+                TreeAction::Toggled(id) if sftp_from == Some(from) => {
+                    self.sftp_toggle(*id, cx);
+                    return true;
+                }
+                TreeAction::Selected(id) if sftp_from == Some(from) => {
+                    self.sftp_select(*id);
+                    return true;
+                }
+                _ => return false,
+            }
         }
         let Some(MenuItemAction::Selected(index)) = action.downcast_ref::<MenuItemAction>() else {
             return false;
@@ -1338,8 +1430,8 @@ impl Component for Root {
         let Some(surface) = &self.terminal_surface else {
             return false;
         };
-        let ssh = surface.context_menu_ssh.handle().id == from;
-        let local = surface.context_menu_local.handle().id == from;
+        let ssh = surface.context_menu_ssh.handle(cx).id == from;
+        let local = surface.context_menu_local.handle(cx).id == from;
         if !ssh && !local {
             return false;
         }
@@ -1389,19 +1481,23 @@ impl Component for Root {
             )
         };
         if screen != self.last_screen
-            || sftp_open != self.last_sftp_open
             || sidebar_open != self.last_sidebar_open
-            || sidebar_tab != self.last_sidebar_tab
             || sessions_rev != self.last_sessions_rev
             || width != self.last_width
             || height != self.last_height
         {
             self.rebuild_body(cx);
+        } else if sidebar_tab != self.last_sidebar_tab {
+            // 侧栏两页只切 display：重建 body 会重挂终端并造成闪烁。
+            self.last_sidebar_tab = sidebar_tab;
+            if let Some(sidebar) = self.sidebar_ui.as_mut() {
+                show_sidebar_page(cx, &mut sidebar.view, sidebar_tab);
+            }
         }
         if saved_rev != self.last_saved_rev {
             self.last_saved_rev = saved_rev;
-            if sidebar_open && sidebar_tab == 0 {
-                self.refresh_saved_rows(cx);
+            if sidebar_open {
+                self.refresh_saved_tree();
             }
         }
         if status != self.last_status {
@@ -1425,7 +1521,6 @@ impl Component for Root {
         }
         if label != self.last_tab_label {
             self.last_tab_label = label.clone();
-            self.update_session_row(cx);
         }
         if dialog_open && self.dialog.is_none() {
             self.open_dialog(cx);
@@ -1433,7 +1528,19 @@ impl Component for Root {
             self.close_dialog(cx);
         }
         if self.sftp.is_some() {
-            self.refresh_sftp_rows(cx);
+            let (rev, notice) = {
+                let shared = self.shared.lock().expect("shared lock");
+                (shared.sftp.rev, shared.sftp.notice.clone())
+            };
+            if rev != self.last_sftp_rev {
+                self.last_sftp_rev = rev;
+                self.refresh_sftp_tree();
+            }
+            if let Some(sidebar) = self.sidebar_ui.as_mut()
+                && let Some(text) = sidebar.view.control_mut("sftp_notice")
+            {
+                text.set_text(cx, &notice);
+            }
         }
     }
 }
@@ -1495,20 +1602,6 @@ fn update_dialog_error(cx: &mut Ctx<'_>, view: &mut Built, shared: &Arc<Mutex<Sh
     if let Some(text) = view.control_mut("error") {
         text.set_text(cx, &message);
         text.set_visible(cx, failed);
-    }
-}
-
-fn default_local_path(name: &str) -> String {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_default();
-    if home.is_empty() {
-        name.to_owned()
-    } else {
-        std::path::PathBuf::from(home)
-            .join(name)
-            .to_string_lossy()
-            .into_owned()
     }
 }
 

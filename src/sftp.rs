@@ -13,13 +13,33 @@ use crate::{
     app::{Bridge, SftpEntry, SshEvent},
     ssh::{self, AuthOptions},
 };
+use std::path::{Path, PathBuf};
 
 /// UI → SFTP 任务。串行处理，避免并发改写同一远端目录。
 #[derive(Debug)]
 pub enum SftpAction {
+    /// 以该目录为树根重新浏览（旧的目录缓存作废）。
+    Open(String),
+    /// 懒加载某目录的子项（展开时用）。
     List(String),
-    Download { remote: String, local: String },
-    Upload { local: String, remote: String },
+    Download {
+        remote: String,
+        local: String,
+    },
+    /// 递归下载远端目录到本地目录。
+    DownloadDir {
+        remote: String,
+        local: String,
+    },
+    Upload {
+        local: String,
+        remote: String,
+    },
+    /// 递归上传本地目录到远端目录（远端不需要预先存在）。
+    UploadDir {
+        local: String,
+        remote: String,
+    },
     Close,
 }
 
@@ -66,6 +86,12 @@ async fn run(
 
     while let Some(action) = actions.recv().await {
         match action {
+            SftpAction::Open(path) => match list(&sftp, &path).await {
+                Ok(entries) => bridge.notify(SshEvent::SftpRoot { path, entries }),
+                Err(err) => {
+                    bridge.notify(SshEvent::SftpError(format!("列目录 {path} 失败：{err}")))
+                }
+            },
             SftpAction::List(path) => match list(&sftp, &path).await {
                 Ok(entries) => bridge.notify(SshEvent::SftpListing { path, entries }),
                 Err(err) => {
@@ -91,6 +117,18 @@ async fn run(
                     bridge.notify(SshEvent::SftpError(format!("下载 {remote} 失败：{err}")));
                 }
             },
+            SftpAction::DownloadDir { remote, local } => {
+                match download_dir(&sftp, &remote, Path::new(&local)).await {
+                    Ok((files, bytes)) => bridge.notify(SshEvent::SftpNotice(format!(
+                        "已下载目录 {remote} → {local}（{files} 个文件，{bytes} 字节）"
+                    ))),
+                    Err(err) => {
+                        bridge.notify(SshEvent::SftpError(format!(
+                            "下载目录 {remote} 失败：{err}"
+                        )));
+                    }
+                }
+            }
             SftpAction::Upload { local, remote } => match tokio::fs::read(&local).await {
                 Ok(bytes) => {
                     if let Err(err) = sftp.write(&remote, &bytes).await {
@@ -118,6 +156,31 @@ async fn run(
                     )));
                 }
             },
+            SftpAction::UploadDir { local, remote } => {
+                match upload_dir(&sftp, Path::new(&local), &remote).await {
+                    Ok((files, bytes)) => {
+                        let parent = parent_path(&remote);
+                        let notice = format!(
+                            "已上传目录 {local} → {remote}（{files} 个文件，{bytes} 字节）"
+                        );
+                        match list(&sftp, &parent).await {
+                            Ok(entries) => {
+                                bridge.notify(SshEvent::SftpNotice(notice));
+                                bridge.notify(SshEvent::SftpListing {
+                                    path: parent,
+                                    entries,
+                                });
+                            }
+                            Err(err) => {
+                                bridge.notify(SshEvent::SftpError(format!("刷新目录失败：{err}")));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        bridge.notify(SshEvent::SftpError(format!("上传目录 {local} 失败：{err}")));
+                    }
+                }
+            }
             SftpAction::Close => break,
         }
     }
@@ -130,36 +193,112 @@ async fn run(
 }
 
 async fn list(sftp: &SftpSession, path: &str) -> Result<Vec<SftpEntry>> {
-    let mut entries = vec![SftpEntry {
-        name: "..".to_owned(),
-        is_dir: true,
-        size: 0,
-    }];
+    let mut entries = Vec::new();
     for entry in sftp
         .read_dir(path)
         .await
         .with_context(|| format!("读取 {path}"))?
     {
-        let metadata = entry.metadata();
         entries.push(SftpEntry {
             name: entry.file_name(),
-            is_dir: metadata.is_dir(),
-            size: metadata.len(),
+            is_dir: entry.metadata().file_type().is_dir(),
         });
     }
     sort_entries(&mut entries);
     Ok(entries)
 }
 
-/// 目录在前，同类按名字（忽略大小写）排序，`..` 永远在最前。
+/// 逐级创建远端目录；已存在的层级忽略（SFTP 的 mkdir 不能带 `-p`）。
+async fn ensure_remote_dir(sftp: &SftpSession, path: &str) {
+    let absolute = path.starts_with('/');
+    let mut current = String::new();
+    for part in path.split('/') {
+        if part.is_empty() {
+            continue;
+        }
+        if current.is_empty() {
+            if absolute {
+                current.push('/');
+            }
+        } else {
+            current.push('/');
+        }
+        current.push_str(part);
+        let _ = sftp.create_dir(current.clone()).await;
+    }
+}
+
+/// 递归上传本地目录；返回（文件数, 字节数）。
+async fn upload_dir(sftp: &SftpSession, local: &Path, remote: &str) -> Result<(usize, u64)> {
+    ensure_remote_dir(sftp, remote).await;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut stack: Vec<(PathBuf, String)> = vec![(local.to_path_buf(), remote.to_owned())];
+    while let Some((dir, remote_dir)) = stack.pop() {
+        let mut reader = tokio::fs::read_dir(&dir)
+            .await
+            .with_context(|| format!("读取 {}", dir.display()))?;
+        while let Some(entry) = reader.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let target = join_remote(&remote_dir, &name);
+            if entry.metadata().await?.is_dir() {
+                ensure_remote_dir(sftp, &target).await;
+                stack.push((path, target));
+            } else {
+                let data = tokio::fs::read(&path)
+                    .await
+                    .with_context(|| format!("读取 {}", path.display()))?;
+                sftp.write(&target, &data)
+                    .await
+                    .with_context(|| format!("写入 {target}"))?;
+                files += 1;
+                bytes += data.len() as u64;
+            }
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// 递归下载远端目录；返回（文件数, 字节数）。
+async fn download_dir(sftp: &SftpSession, remote: &str, local: &Path) -> Result<(usize, u64)> {
+    tokio::fs::create_dir_all(local)
+        .await
+        .with_context(|| format!("创建 {}", local.display()))?;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut stack: Vec<(String, PathBuf)> = vec![(remote.to_owned(), local.to_path_buf())];
+    while let Some((remote_dir, local_dir)) = stack.pop() {
+        let entries = sftp
+            .read_dir(&remote_dir)
+            .await
+            .with_context(|| format!("读取 {remote_dir}"))?;
+        for entry in entries {
+            let name = entry.file_name();
+            let target = join_remote(&remote_dir, &name);
+            let path = local_dir.join(&name);
+            if entry.metadata().file_type().is_dir() {
+                tokio::fs::create_dir_all(&path).await?;
+                stack.push((target, path));
+            } else {
+                let data = sftp
+                    .read(&target)
+                    .await
+                    .with_context(|| format!("读取 {target}"))?;
+                tokio::fs::write(&path, &data)
+                    .await
+                    .with_context(|| format!("写入 {}", path.display()))?;
+                files += 1;
+                bytes += data.len() as u64;
+            }
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// 目录在前，同类按名字（忽略大小写）排序。
 fn sort_entries(entries: &mut [SftpEntry]) {
     entries.sort_by(|a, b| {
-        if a.name == ".." {
-            return std::cmp::Ordering::Less;
-        }
-        if b.name == ".." {
-            return std::cmp::Ordering::Greater;
-        }
         b.is_dir
             .cmp(&a.is_dir)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
@@ -196,7 +335,6 @@ mod tests {
         SftpEntry {
             name: name.to_owned(),
             is_dir,
-            size: 0,
         }
     }
 
@@ -215,16 +353,15 @@ mod tests {
     }
 
     #[test]
-    fn sort_entries_puts_parent_first_then_directories() {
+    fn sort_entries_puts_directories_first() {
         let mut entries = vec![
             entry("z.txt", false),
             entry("B", true),
             entry("a.txt", false),
-            entry("..", true),
             entry("A", true),
         ];
         sort_entries(&mut entries);
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        assert_eq!(names, ["..", "A", "B", "a.txt", "z.txt"]);
+        assert_eq!(names, ["A", "B", "a.txt", "z.txt"]);
     }
 }

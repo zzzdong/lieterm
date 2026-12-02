@@ -40,6 +40,10 @@ pub enum UiEvent {
         px_width: u32,
         px_height: u32,
     },
+    /// 远端 `rz`：用户选好的上传文件（空 = 取消）。
+    ZmodemFiles(Vec<PathBuf>),
+    /// 远端 `sz`：用户选好的接收目录（`None` = 取消）。
+    ZmodemTarget(Option<PathBuf>),
 }
 
 /// 后台事件带上会话 id，避免后台数据写进当前活动标签。
@@ -79,14 +83,25 @@ pub enum SshEvent {
         path: String,
         entries: Vec<SftpEntry>,
     },
-    /// SFTP 列目录完成。
+    /// SFTP 懒加载某个目录完成（展开时用）。
     SftpListing {
+        path: String,
+        entries: Vec<SftpEntry>,
+    },
+    /// SFTP 树根切换（「上一层」），旧的目录缓存作废。
+    SftpRoot {
         path: String,
         entries: Vec<SftpEntry>,
     },
     /// SFTP 操作提示 / 错误（不切换主会话状态）。
     SftpNotice(String),
     SftpError(String),
+    /// 远端发起了 ZMODEM 传输，需要用户选文件（上传）或目录（下载）。
+    ZmodemRequest {
+        upload: bool,
+    },
+    /// ZMODEM 结束提示。
+    ZmodemNotice(String),
 }
 
 pub enum UiAction {
@@ -128,19 +143,31 @@ pub enum UiAction {
 pub struct SftpEntry {
     pub name: String,
     pub is_dir: bool,
-    pub size: u64,
 }
 
 /// SFTP 侧边栏状态（由后台事件更新，Component 每帧读取）。
+///
+/// 树是懒加载的：`listings` 只保存已经拉过的目录，展开时再补。
 #[derive(Clone, Debug, Default)]
 pub struct SftpState {
     pub open: bool,
+    /// 树根目录（连接建立时的远端路径；「上一层」把它切到父目录）。
     pub path: String,
-    pub entries: Vec<SftpEntry>,
-    pub selected: Option<usize>,
-    /// 上传源文件 / 下载目标文件。
-    pub local_path: String,
+    /// 已加载的目录内容：远端绝对路径 → 条目。
+    pub listings: HashMap<String, Vec<SftpEntry>>,
+    /// 选中的远端项：完整路径 + 是否目录。
+    pub selected: Option<(String, bool)>,
+    /// 目录缓存 / 根目录变化计数；UI 靠它决定何时重建远端树。
+    pub rev: u64,
     pub notice: String,
+}
+
+impl SftpState {
+    /// 某目录已加载的条目。
+    #[must_use]
+    pub fn entries_of(&self, path: &str) -> Option<&[SftpEntry]> {
+        self.listings.get(path).map(Vec::as_slice)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +186,8 @@ type InputSlot = Arc<Mutex<Option<UnboundedSender<UiEvent>>>>;
 #[derive(Clone, Debug, Default)]
 pub struct SavedSession {
     pub name: String,
+    /// 所属文件夹名；空串表示直接挂在根级。
+    pub folder: String,
     pub kind: u8,
     pub host: String,
     pub port: u16,
@@ -166,12 +195,20 @@ pub struct SavedSession {
     pub identity: String,
 }
 
-fn sessions_path() -> PathBuf {
+fn config_dir() -> PathBuf {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".lieterm").join("sessions.tsv")
+    home.join(".lieterm")
+}
+
+fn sessions_path() -> PathBuf {
+    config_dir().join("sessions.tsv")
+}
+
+fn folders_path() -> PathBuf {
+    config_dir().join("folders.tsv")
 }
 
 fn escape_field(value: &str) -> String {
@@ -214,6 +251,10 @@ pub fn load_saved_sessions() -> Vec<SavedSession> {
             }
             Some(SavedSession {
                 name: unescape_field(fields[0]),
+                folder: fields
+                    .get(6)
+                    .map(|field| unescape_field(field))
+                    .unwrap_or_default(),
                 kind: fields[1].parse().unwrap_or(1),
                 host: unescape_field(fields[2]),
                 port: fields[3].parse().unwrap_or(22),
@@ -222,6 +263,40 @@ pub fn load_saved_sessions() -> Vec<SavedSession> {
             })
         })
         .collect()
+}
+
+/// 读取侧栏文件夹顺序；旧版本没有这个文件时返回空表。
+pub fn load_saved_folders() -> Vec<String> {
+    let Ok(text) = fs::read_to_string(folders_path()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .map(unescape_field)
+        .collect()
+}
+
+/// 追加一个文件夹名：空名或同名返回 `false`（落盘由调用方决定）。
+pub fn add_folder(folders: &mut Vec<String>, name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || folders.iter().any(|folder| folder == name) {
+        return false;
+    }
+    folders.push(name.to_owned());
+    true
+}
+
+pub fn save_saved_folders(folders: &[String]) -> std::io::Result<()> {
+    let path = folders_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut text = String::new();
+    for folder in folders {
+        text.push_str(&escape_field(folder));
+        text.push('\n');
+    }
+    fs::write(path, text)
 }
 
 pub fn save_saved_sessions(sessions: &[SavedSession]) -> std::io::Result<()> {
@@ -242,6 +317,8 @@ pub fn save_saved_sessions(sessions: &[SavedSession]) -> std::io::Result<()> {
         text.push_str(&escape_field(&session.user));
         text.push('\t');
         text.push_str(&escape_field(&session.identity));
+        text.push('\t');
+        text.push_str(&escape_field(&session.folder));
         text.push('\n');
     }
     fs::write(path, text)
@@ -265,7 +342,9 @@ pub struct Shared {
     pub sidebar_tab: usize,
     /// 侧栏里可双击连接的保存记录。
     pub saved: Vec<SavedSession>,
-    /// 保存记录变化计数；Component 靠它决定何时重建会话页。
+    /// 侧栏文件夹（顺序即显示顺序）；会话通过 `SavedSession.folder` 归属。
+    pub folders: Vec<String>,
+    /// 保存记录 / 文件夹变化计数；Component 靠它对齐会话树。
     pub saved_rev: u64,
     /// 是否允许系统 IME（默认关闭：终端里输入 ASCII 命令时不该被拼音组合）。
     pub ime: bool,
@@ -306,6 +385,7 @@ impl Default for Shared {
             sidebar_open: true,
             sidebar_tab: 0,
             saved: Vec::new(),
+            folders: Vec::new(),
             saved_rev: 0,
             ime: false,
             dialog_open: true,
@@ -389,6 +469,8 @@ pub struct LietermApp {
     focus_pending: bool,
     /// 远程标题同步（只在变化时调 `set_title`）。
     last_title: String,
+    /// ZMODEM 下载目录（首次选择后记住，后续 `sz` 直接落盘）。
+    zmodem_dir: Option<PathBuf>,
     /// `LIETERM_LOCAL` 指定的本地 shell：首帧自动进入会话（试验 / 演示用）。
     pending_local: Option<String>,
 }
@@ -404,6 +486,7 @@ impl LietermApp {
             width: 800.0,
             height: 600.0,
             saved: load_saved_sessions(),
+            folders: load_saved_folders(),
             // 终端默认关 IME：`LIETERM_IME=1` 时才允许拼音输入。
             ime: std::env::var_os("LIETERM_IME").is_some(),
             ..Shared::default()
@@ -426,7 +509,24 @@ impl LietermApp {
             redraw,
             focus_pending: false,
             last_title: String::new(),
+            zmodem_dir: None,
             pending_local,
+        }
+    }
+
+    /// 给指定会话的后台任务发一条 UI→后台事件。
+    fn send_session_event(&self, session: SessionId, event: UiEvent) {
+        let Ok(shared) = self.shared.lock() else {
+            return;
+        };
+        let Some(target) = shared.sessions.iter().find(|item| item.id == session) else {
+            return;
+        };
+        let Ok(slot) = target.input.lock() else {
+            return;
+        };
+        if let Some(sender) = slot.as_ref() {
+            let _ = sender.send(event);
         }
     }
 
@@ -972,19 +1072,28 @@ impl AppHandler for LietermApp {
                 }
                 SshEvent::SftpReady { path, entries } => {
                     if let Ok(mut shared) = self.shared.lock() {
+                        shared.sftp.listings.clear();
+                        shared.sftp.listings.insert(path.clone(), entries);
                         shared.sftp.path = path.clone();
-                        shared.sftp.entries = entries;
                         shared.sftp.selected = None;
+                        shared.sftp.rev += 1;
                         shared.sftp.notice = format!("SFTP 目录：{path}");
                     }
                 }
                 SshEvent::SftpListing { path, entries } => {
                     if let Ok(mut shared) = self.shared.lock() {
+                        shared.sftp.listings.insert(path, entries);
+                        shared.sftp.rev += 1;
+                    }
+                }
+                SshEvent::SftpRoot { path, entries } => {
+                    if let Ok(mut shared) = self.shared.lock() {
+                        shared.sftp.listings.clear();
+                        shared.sftp.listings.insert(path.clone(), entries);
                         shared.sftp.path = path.clone();
                         shared.sftp.selected = None;
-                        shared.sftp.notice =
-                            format!("{}（{} 项）", path, entries.len().saturating_sub(1));
-                        shared.sftp.entries = entries;
+                        shared.sftp.rev += 1;
+                        shared.sftp.notice = path;
                     }
                 }
                 SshEvent::SftpNotice(message) => {
@@ -995,6 +1104,41 @@ impl AppHandler for LietermApp {
                 SshEvent::SftpError(message) => {
                     if let Ok(mut shared) = self.shared.lock() {
                         shared.sftp.notice = format!("错误：{message}");
+                    }
+                }
+                SshEvent::ZmodemRequest { upload } => {
+                    if upload {
+                        let files = rfd::FileDialog::new()
+                            .set_title("ZMODEM：选择要发送的文件")
+                            .pick_files()
+                            .unwrap_or_default();
+                        self.send_session_event(session, UiEvent::ZmodemFiles(files));
+                    } else {
+                        let dir = self.zmodem_dir.clone().or_else(|| {
+                            rfd::FileDialog::new()
+                                .set_title("ZMODEM：选择接收目录")
+                                .pick_folder()
+                        });
+                        if dir.is_some() {
+                            self.zmodem_dir = dir.clone();
+                        }
+                        self.send_session_event(session, UiEvent::ZmodemTarget(dir));
+                    }
+                }
+                SshEvent::ZmodemNotice(message) => {
+                    if let Ok(mut shared) = self.shared.lock()
+                        && let Some(target) =
+                            shared.sessions.iter_mut().find(|item| item.id == session)
+                    {
+                        if let Ok(mut terminal) = target.terminal.lock() {
+                            terminal.advance(
+                                format!("\r\n\x1b[36m[lieterm] {message}\x1b[0m\r\n").as_bytes(),
+                            );
+                        }
+                        target.dirty = true;
+                        if shared.active == Some(session) {
+                            shared.term_dirty = true;
+                        }
                     }
                 }
             }

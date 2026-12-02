@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use alacritty_terminal::{
     event::{Event, EventListener},
     grid::{Dimensions, Scroll},
+    index::{Column, Line, Point as GridPoint},
     term::{Config as TermConfig, Term, cell::Flags},
     vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Processor, Rgb},
 };
@@ -37,6 +38,21 @@ pub struct FontConfig {
 
 const DEFAULT_BG: [u8; 3] = [0x1c, 0x1c, 0x1c];
 const DEFAULT_FG: [u8; 3] = [0xcc, 0xcc, 0xcc];
+/// 选区覆盖色：半透明品牌蓝，叠在单元格背景上、文本之下。
+const SELECTION_BG: [u8; 4] = [0x42, 0x7a, 0xba, 110];
+
+/// 选区端点：网格绝对行（含回滚，屏幕首行 = `-display_offset`）+ 列。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionPoint {
+    pub line: i32,
+    pub column: usize,
+}
+
+impl SelectionPoint {
+    fn key(self) -> (i32, usize) {
+        (self.line, self.column)
+    }
+}
 
 /// 单个会话保留的回滚行数。alacritty 默认 10000 行，200 列时单个 Term 的网格可达 ~100 MB。
 const SCROLLBACK_LINES: usize = 2000;
@@ -154,6 +170,11 @@ pub struct Terminal {
     title: Arc<Mutex<Option<String>>>,
     cursor_visible: bool,
     received: usize,
+    /// 字形墨迹带相对格顶的偏移与高度（逻辑像素）：光标按它画，避免块光标比字高。
+    text_top: f64,
+    text_height: f64,
+    /// 鼠标选区（按下的锚点 + 当前焦点）；两端都按网格绝对行记录。
+    selection: Option<(SelectionPoint, SelectionPoint)>,
 }
 
 impl Terminal {
@@ -187,7 +208,24 @@ impl Terminal {
             title,
             cursor_visible: true,
             received: 0,
+            text_top: 0.0,
+            text_height: 0.0,
+            selection: None,
         }
+        .with_text_metrics()
+    }
+
+    /// 量一次字形墨迹带：光标 / 选区的高度与纵向位置都按它算。
+    fn with_text_metrics(mut self) -> Self {
+        let style = TextStyle::new(Color::WHITE, self.font.font_size, self.font.family.clone())
+            .with_line_height(self.font.cell_height)
+            .with_baseline(TextBaseline::Top);
+        let metrics = measure_text(&[RichSpan::new("M", style)], None).metrics;
+        let top = (metrics.alphabetic_baseline - metrics.em_height_ascent).max(0.0);
+        let height = (metrics.em_height_ascent + metrics.em_height_descent).max(1.0);
+        self.text_top = top;
+        self.text_height = height.min((self.font.cell_height - top).max(1.0));
+        self
     }
 
     pub fn font(&self) -> &FontConfig {
@@ -255,6 +293,66 @@ impl Terminal {
         self.term.scroll_display(Scroll::Delta(lines));
     }
 
+    /// 逻辑坐标（相对画面左上角）落到哪个格：行是网格绝对行，滚动后依然对得上。
+    #[must_use]
+    pub fn position_at(&self, x: f64, y: f64) -> SelectionPoint {
+        let cell_w = self.font.cell_width.max(1.0);
+        let cell_h = self.font.cell_height.max(1.0);
+        let column = ((x.max(0.0) / cell_w).floor() as usize).min(self.cols.saturating_sub(1));
+        let screen_row = ((y.max(0.0) / cell_h).floor() as usize).min(self.rows.saturating_sub(1));
+        let offset = self.term.grid().display_offset() as i32;
+        SelectionPoint {
+            line: screen_row as i32 - offset,
+            column,
+        }
+    }
+
+    /// 按下：开始一段新选区。
+    pub fn begin_selection(&mut self, point: SelectionPoint) {
+        self.selection = Some((point, point));
+    }
+
+    /// 拖动：把焦点端点移到新位置。
+    pub fn extend_selection(&mut self, point: SelectionPoint) {
+        if let Some((_, focus)) = &mut self.selection {
+            *focus = point;
+        }
+    }
+
+    /// 抬起：单击（锚点等于焦点）不留选区。
+    pub fn finish_selection(&mut self) {
+        if let Some((anchor, focus)) = self.selection
+            && anchor == focus
+        {
+            self.selection = None;
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection_range().is_some()
+    }
+
+    /// 选区的可读文本（按行拼接，末尾空白裁掉）。
+    #[must_use]
+    pub fn selection_text(&self) -> String {
+        let Some((start, end)) = self.selection_range() else {
+            return String::new();
+        };
+        let history = self.term.grid().history_size() as i32;
+        let last = self.rows as i32 - 1;
+        let clamp = |line: i32| line.clamp(-history, last);
+        self.term.bounds_to_string(
+            GridPoint::new(Line(clamp(start.line)), Column(start.column)),
+            GridPoint::new(Line(clamp(end.line)), Column(end.column)),
+        )
+    }
+
+    /// 归一化的选区（阅读顺序：起点在前）。
+    fn selection_range(&self) -> Option<(SelectionPoint, SelectionPoint)> {
+        let (a, b) = self.selection?;
+        Some(if a.key() <= b.key() { (a, b) } else { (b, a) })
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize) {
         if cols == self.cols && rows == self.rows {
             return;
@@ -294,6 +392,7 @@ impl Terminal {
         let content = self.term.renderable_content();
         let visible_rows = self.term.grid().screen_lines().min(self.rows);
         let offset = content.display_offset;
+        let selection = self.selection_range();
         self.row_buffer.clear();
         self.row_buffer
             .resize_with(visible_rows, || Vec::with_capacity(self.cols));
@@ -367,6 +466,37 @@ impl Terminal {
                 start = end;
             }
 
+            // 选区：压在单元格背景上、文本之下，按行裁出区间。
+            if let Some((first, last)) = selection {
+                let line = row_index as i32 - offset as i32;
+                if line >= first.line && line <= last.line {
+                    let from = if line == first.line { first.column } else { 0 };
+                    let to = if line == last.line {
+                        last.column
+                    } else {
+                        self.cols.saturating_sub(1)
+                    };
+                    if to >= from {
+                        let color = Color::rgba(
+                            SELECTION_BG[0],
+                            SELECTION_BG[1],
+                            SELECTION_BG[2],
+                            SELECTION_BG[3],
+                        );
+                        let area = rect(
+                            left_inset + from as f64 * cw,
+                            y,
+                            (to - from + 1) as f64 * cw,
+                            ch,
+                        );
+                        scene.push_node(SceneNode::new(Element::rect(
+                            area,
+                            FillStrokeStyle::fill(color),
+                        )));
+                    }
+                }
+            }
+
             // 前景：**按列定位**，不依赖整行文本的自然排版：
             // - 宽字符单独成段，起点 = col × cw（字形 advance 与两格网格的差不会累积）；
             // - 窄字符按"列连续 + 同色同属性"成段，段起点同样是 col × cw。
@@ -411,11 +541,15 @@ impl Terminal {
             let row = cursor.point.line.0 + offset as i32;
             if row >= 0 && (row as usize) < visible_rows {
                 let x = left_inset + cursor.point.column.0 as f64 * cw;
-                let y = top_inset + row as f64 * ch;
+                // 光标按字形墨迹带（而不是整格）画：块光标不该比文字高、也不该偏下。
+                let ink_top = top_inset + row as f64 * ch + self.text_top * scale;
+                let ink_height = (self.text_height * scale).max(1.0);
                 let area = match cursor.shape {
-                    CursorShape::Underline => rect(x, y + ch - 2.0 * scale, cw, 2.0 * scale),
-                    CursorShape::Beam => rect(x, y, 2.0 * scale, ch),
-                    _ => rect(x, y, cw, ch),
+                    CursorShape::Underline => {
+                        rect(x, ink_top + ink_height - 2.0 * scale, cw, 2.0 * scale)
+                    }
+                    CursorShape::Beam => rect(x, ink_top, 2.0 * scale, ink_height),
+                    _ => rect(x, ink_top, cw, ink_height),
                 };
                 let color = Color::rgba(DEFAULT_FG[0], DEFAULT_FG[1], DEFAULT_FG[2], 160);
                 scene.push_node(SceneNode::new(Element::rect(
@@ -634,5 +768,44 @@ mod tests {
         term.render(800, 400, 1.0, 0.0, 0.0);
         let image = term.image().expect("渲染出位图");
         assert_eq!((image.width, image.height), (800, 400));
+    }
+
+    #[test]
+    fn selection_text_covers_dragged_cells() {
+        let mut term = Terminal::new(20, 5, test_font(8.0));
+        term.advance(b"hello world\r\nsecond line");
+
+        // 从 (0,0) 拖到第 0 行第 4 列：两端都含，得到 "hello"。
+        let start = term.position_at(0.0, 0.0);
+        term.begin_selection(start);
+        term.extend_selection(term.position_at(4.0 * 8.0 + 1.0, 1.0));
+        assert!(term.has_selection());
+        assert_eq!(term.selection_text(), "hello");
+
+        // 反向拖选归一化到同一段。
+        let start = term.position_at(4.0 * 8.0 + 1.0, 1.0);
+        term.begin_selection(start);
+        term.extend_selection(term.position_at(0.0, 0.0));
+        assert_eq!(term.selection_text(), "hello");
+
+        // 单击（锚点等于焦点）不留选区。
+        let point = term.position_at(0.0, 0.0);
+        term.begin_selection(point);
+        term.finish_selection();
+        assert!(!term.has_selection());
+        assert_eq!(term.selection_text(), "");
+    }
+
+    #[test]
+    fn cursor_ink_box_stays_inside_the_cell() {
+        let term = Terminal::new(20, 5, test_font(8.0));
+        assert!(term.text_top >= 0.0, "墨迹带不能高过格顶");
+        assert!(term.text_height > 1.0, "墨迹带要有高度");
+        assert!(
+            term.text_top + term.text_height <= DEFAULT_CELL_HEIGHT + 0.001,
+            "墨迹带不能超出单元格：top={} height={}",
+            term.text_top,
+            term.text_height
+        );
     }
 }

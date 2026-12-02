@@ -8,6 +8,7 @@ mod ssh_config;
 mod term;
 mod terminal_view;
 mod ui;
+mod zmodem;
 
 use anyhow::Result;
 use weaveui::platform::{WindowOptions, run};

@@ -132,6 +132,8 @@ fn run(
                     i16::try_from(rows).unwrap_or(i16::MAX),
                 );
             }
+            // 本地 shell 不做 ZMODEM，忽略对话框结果。
+            UiEvent::ZmodemFiles(_) | UiEvent::ZmodemTarget(_) => {}
         }
     }
 
@@ -191,6 +193,8 @@ fn run(
                     pixel_height: 0,
                 });
             }
+            // 本地 shell 不做 ZMODEM，忽略对话框结果。
+            UiEvent::ZmodemFiles(_) | UiEvent::ZmodemTarget(_) => {}
         }
     }
 

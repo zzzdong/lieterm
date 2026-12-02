@@ -7,7 +7,7 @@
     <Grid id="local_grid" width="526" columns="78 1fr" gap="8 6">
       <Text text="基本信息" span="2" color="@text-color-secondary"/>
       <Row justify="end"><Text text="名称" color="@text-color-secondary"/></Row>
-      <TextField id="local_name" width="430" on-change="RenameSession"/>
+      <Input id="local_name" width="430" on-change="RenameSession"/>
       <Text text="终端" span="2" color="@text-color-secondary"/>
       <Div/>
       <Select id="shell" width="430" items="__SHELL_ITEMS__"
@@ -22,11 +22,11 @@
         <Grid id="ssh_left_grid" columns="56 1fr" gap="6 6">
           <Text text="连接信息" span="2" color="@text-color-secondary"/>
           <Row justify="end"><Text text="名称" color="@text-color-secondary"/></Row>
-          <TextField id="ssh_name" width="180" on-change="RenameSession"/>
+          <Input id="ssh_name" width="180" on-change="RenameSession"/>
           <Row justify="end"><Text text="主机" color="@text-color-secondary"/></Row>
-          <TextField id="ssh_host" width="180" on-change="SetHost"/>
+          <Input id="ssh_host" width="180" on-change="SetHost"/>
           <Row justify="end"><Text text="端口" color="@text-color-secondary"/></Row>
-          <TextField id="ssh_port" width="180" on-change="SetPort"/>
+          <Input id="ssh_port" width="180" on-change="SetPort"/>
           <Text text="端口默认 22" span="2" color="@text-color-secondary"/>
         </Grid>
       </Column>
@@ -34,17 +34,22 @@
         <Grid id="ssh_right_grid" columns="56 1fr" gap="6 6">
           <Text text="认证" span="2" color="@text-color-secondary"/>
           <Row justify="end"><Text text="用户" color="@text-color-secondary"/></Row>
-          <TextField id="ssh_user" width="180" on-change="SetUser"/>
+          <Input id="ssh_user" width="180" on-change="SetUser"/>
           <Row justify="end"><Text text="密码" color="@text-color-secondary"/></Row>
-          <TextField id="ssh_password" width="180" secure="true" on-change="SetPassword"/>
+          <Input id="ssh_password" width="180" secure="true" on-change="SetPassword"/>
           <Row justify="end"><Text text="密钥" color="@text-color-secondary"/></Row>
-          <TextField id="ssh_identity" width="180" on-change="SetIdentity"/>
+          <Input id="ssh_identity" width="180" on-change="SetIdentity"/>
         </Grid>
       </Column>
       <Text id="ssh_summary" span="2" margin="0 0 0 64"
             color="@text-color-secondary"/>
     </Grid>
   </Column>
+  <Grid id="folder_grid" width="526" columns="78 1fr" gap="8 6">
+    <Row justify="end"><Text text="文件夹" color="@text-color-secondary"/></Row>
+    <Select id="folder" width="430" items="__FOLDER_ITEMS__"
+            on-change="PickFolder"/>
+  </Grid>
   <Text id="error" color="#d54949" text-align="center" display="none"/>
   <Divider/>
   <Row id="dialog_actions" justify="end" width="526" gap="8">

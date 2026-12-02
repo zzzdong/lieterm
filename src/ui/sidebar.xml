@@ -3,12 +3,13 @@
   <Tabs id="sidebar_tabs" items="会话,SFTP" on-change="SwitchSidebarTab"/>
   <Column id="sidebar_pages" grow="1" gap="6">
     <Column id="session_page" grow="1" gap="6">
-      <Text id="sessions_title" text="会话"/>
-      <Div id="current_session" height="34" padding="0 8"
-           direction="row" align="center" cursor="pointer"/>
-      <Text id="saved_title" text="保存的连接（双击连接）"
-            color="@text-color-secondary"/>
-      <Column id="saved_list" gap="2"/>
+      <Row id="folder_bar" gap="4">
+        <Input id="folder_name" placeholder="文件夹名" grow="1" min-width="110"
+               on-change="EditFolderName"/>
+        <Button id="folder_new" label="+ 文件夹" variant="outline"
+                width="96" shrink="0" on-click="NewFolder"/>
+      </Row>
+      <Column id="saved_tree" grow="1"/>
       <Button id="new_session" label="+ 新建连接" variant="outline"
               on-click="NewSession"/>
       <Text id="sidebar_hint"
@@ -17,19 +18,17 @@
     </Column>
     <Column id="sftp_page" grow="1" gap="6" display="none">
       <Text id="sftp_title" text="SFTP"/>
-      <TextField id="sftp_path" placeholder="远端路径" on-change="SetSftpPath"/>
-      <Row id="sftp_browse" gap="6">
-        <Button id="sftp_up" label="↑ 上级" on-click="SftpUp"/>
-        <Button id="sftp_refresh" label="刷新" on-click="SftpRefresh"/>
-        <Button id="sftp_enter" label="进入" on-click="SftpEnter"/>
+      <Row id="sftp_toolbar" gap="2">
+        <Button id="sftp_up" variant="icon" icon="arrow-up" tooltip="上一层"
+                on-click="SftpUp"/>
+        <Button id="sftp_upload" variant="icon" icon="upload" tooltip="上传文件"
+                on-click="SftpUploadFile"/>
+        <Button id="sftp_upload_dir" variant="icon" icon="cloud-upload"
+                tooltip="上传文件夹" on-click="SftpUploadDir"/>
+        <Button id="sftp_download" variant="icon" icon="download" tooltip="下载"
+                on-click="SftpDownload"/>
       </Row>
-      <Scroll id="sftp_list" width="244" height="220"/>
-      <TextField id="sftp_local" placeholder="本地文件" on-change="SetSftpLocal"/>
-      <Row id="sftp_transfer" gap="6">
-        <Button id="sftp_upload" label="上传" on-click="SftpUpload"/>
-        <Button id="sftp_download" label="下载" on-click="SftpDownload"/>
-        <Button id="sftp_close" label="关闭" on-click="SftpClosePanel"/>
-      </Row>
+      <Column id="sftp_tree" grow="1"/>
       <Text id="sftp_notice" font="@font-body-small"/>
     </Column>
   </Column>
