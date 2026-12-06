@@ -1,7 +1,5 @@
 //! 侧栏：会话树（保存记录 + 文件夹）、新建文件夹与树的交互。
 
-use std::time::Instant;
-
 use weaveui::dom::{Element, Icon, Length, WidgetId};
 use weaveui::markup::Built;
 use weaveui::widget::{Ctx, Tree, TreeAction, TreeNode};
@@ -43,6 +41,8 @@ pub(super) struct SessionTree {
 impl SessionTree {
     fn build(cx: &mut Ctx<'_>, parent: Element) -> Self {
         let tree = Tree::build(cx, parent, Vec::new());
+        // 文件夹整行点一下就开合；会话行是叶子，只上报选中 / 连击次数。
+        tree.set_toggle_on_row_click(true);
         cx.edit_layout(tree.root, |layout| {
             layout.width = Length::Auto;
             layout.height = Length::Auto;
@@ -59,14 +59,6 @@ impl SessionTree {
     fn id_for(&mut self, is_folder: bool, key: &str) -> u64 {
         self.ids
             .id(format!("{}:{key}", if is_folder { 'f' } else { 's' }))
-    }
-
-    /// 命中的行（叶子文本不参与命中，目标就是行根）。
-    fn hit(&self, node: Element) -> Option<(u64, SessionNode)> {
-        self.rows
-            .iter()
-            .find(|(id, _)| self.tree.row_of(*id) == Some(node))
-            .cloned()
     }
 
     /// 用当前保存记录与文件夹重建整棵树。
@@ -123,7 +115,7 @@ fn session_label(session: &SavedSession) -> String {
 }
 
 impl Root {
-    /// 记录文件夹的展开态（行点击与箭头点击两条路都要经过这里）。
+    /// 记录文件夹的展开态：`Toggled` 是唯一的来源（行主体与箭头都由 Tree 统一上报）。
     fn toggle_expanded_folder(&mut self, name: String) {
         if self.expanded_folders.contains(&name) {
             self.expanded_folders.retain(|item| item != &name);
@@ -205,44 +197,11 @@ impl Root {
         }
     }
 
-    /// 会话树上的按下：文件夹单击开合、会话双击连接。未命中返回 `false`。
-    pub(super) fn session_pointer_down(&mut self, target: Element, cx: &mut Ctx<'_>) -> bool {
-        let now = Instant::now();
-        let double = self
-            .last_click
-            .is_some_and(|(node, at)| node == target && now.duration_since(at).as_millis() < 400);
-        // 连击计时对每次按下都更新，否则从别处移回来会被误判成双击。
-        self.last_click = Some((target, now));
-        let Some((id, node)) = self
-            .sidebar_ui
-            .as_ref()
-            .and_then(|sidebar| sidebar.sessions.hit(target))
-        else {
-            return false;
-        };
-        match node {
-            // 文件夹行：单击即展开 / 收起（箭头由控件自己处理）。
-            SessionNode::Folder(name) if !double => {
-                if let Some(sidebar) = &self.sidebar_ui {
-                    sidebar.sessions.tree.toggle(cx, id);
-                }
-                self.toggle_expanded_folder(name);
-                true
-            }
-            // 会话行：双击连接。
-            SessionNode::Session(name) if double => {
-                self.connect_saved_named(&name);
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// 会话树上报的动作；不是会话树的动作返回 `false`。
     pub(super) fn session_tree_action(&mut self, action: &TreeAction) -> bool {
         match action {
             TreeAction::Toggled(id) => {
-                // 记住展开的文件夹：body 重建（新建标签 / 缩放）后要按名字回放。
+                // 文件夹开合（行主体与箭头都走这一条）：记住展开态，body 重建后按名字回放。
                 let folder = self.sidebar_ui.as_ref().and_then(|sidebar| {
                     sidebar
                         .sessions
@@ -253,6 +212,24 @@ impl Root {
                 });
                 if let Some(SessionNode::Folder(name)) = folder {
                     self.toggle_expanded_folder(name);
+                }
+                true
+            }
+            TreeAction::Selected { id, clicks } => {
+                // 会话行双击连接、单击只选中；文件夹行双击不开连接（开合已由 Toggled 负责）。
+                if *clicks < 2 {
+                    return true;
+                }
+                let session = self.sidebar_ui.as_ref().and_then(|sidebar| {
+                    sidebar
+                        .sessions
+                        .rows
+                        .iter()
+                        .find(|(row, _)| row == id)
+                        .map(|(_, node)| node.clone())
+                });
+                if let Some(SessionNode::Session(name)) = session {
+                    self.connect_saved_named(&name);
                 }
                 true
             }
@@ -285,7 +262,6 @@ impl Root {
                 }
                 true
             }
-            _ => false,
         }
     }
 

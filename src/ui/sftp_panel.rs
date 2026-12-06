@@ -1,7 +1,5 @@
 //! SFTP 侧栏：远端目录树、懒加载展开、上传 / 下载与拖放重命名。
 
-use std::collections::HashSet;
-
 use weaveui::dom::{Element, Icon, Length, WidgetId};
 use weaveui::widget::{Ctx, Tree, TreeAction, TreeNode};
 
@@ -9,18 +7,19 @@ use super::{Root, TreeIds};
 use crate::app::{SftpState, UiAction};
 use crate::sftp;
 
-/// SFTP 面板：远端树 + 已展开目录（懒加载）。
+/// SFTP 面板：远端树（展开态由 Tree 自己持有，懒加载靠 `Toggled` 驱动）。
 pub(super) struct SftpUi {
     tree: Tree,
     ids: TreeIds,
     /// id → （远端完整路径, 是否目录），命中与选中都靠它反查。
     rows: Vec<(u64, String, bool)>,
-    expanded: HashSet<String>,
 }
 
 impl SftpUi {
     pub(super) fn build(cx: &mut Ctx<'_>, parent: Element) -> Self {
         let tree = Tree::build(cx, parent, Vec::new());
+        // 目录整行点一下就开合（文件行是叶子，只上报选中）。
+        tree.set_toggle_on_row_click(true);
         cx.edit_layout(tree.root, |layout| {
             layout.width = Length::Auto;
             layout.height = Length::Auto;
@@ -30,21 +29,12 @@ impl SftpUi {
             tree,
             ids: TreeIds::default(),
             rows: Vec::new(),
-            expanded: HashSet::new(),
         }
     }
 
     /// SFTP 树的实例 id：`on_child_action` 靠它分辨动作来自哪棵树。
     pub(super) fn tree_id(&self, cx: &Ctx<'_>) -> WidgetId {
         self.tree.handle(cx).id
-    }
-
-    /// 命中的树行（叶子文本不参与命中，目标就是行根）。
-    fn hit(&self, node: Element) -> Option<(u64, String, bool)> {
-        self.rows
-            .iter()
-            .find(|(id, _, _)| self.tree.row_of(*id) == Some(node))
-            .cloned()
     }
 
     fn row(&self, id: u64) -> Option<(String, bool)> {
@@ -154,45 +144,25 @@ impl Root {
         }
     }
 
-    /// 行主体单击：Tree 不会自己翻转，由这里翻转后同步展开记录。
+    /// 树的展开态变了：只处理"展开且尚未加载"的情况，按需拉取子项。
     ///
-    /// 箭头点击不走这里——`Tree::on_command` 已翻转并只上报 `TreeAction::Toggled`，
-    /// 由 [`Self::sftp_sync_expanded`] 收尾；两条路都只翻一次。
-    fn sftp_toggle(&mut self, id: u64, cx: &mut Ctx<'_>) {
-        let Some(sftp) = self.sftp.as_mut() else {
-            return;
-        };
-        if !sftp.row(id).is_some_and(|(_, is_dir)| is_dir) {
-            return;
-        }
-        sftp.tree.toggle(cx, id);
-        self.sftp_sync_expanded(id);
-    }
-
-    /// 树的展开态已翻转：同步展开记录，首次展开时按需拉取子项。
-    fn sftp_sync_expanded(&mut self, id: u64) {
+    /// 收起不用做任何事；展开态本身住在 `Tree` 里（`is_expanded`），宿主不留副本。
+    fn sftp_on_toggled(&mut self, id: u64) {
         let Some((path, is_dir)) = self.sftp.as_ref().and_then(|sftp| sftp.row(id)) else {
             return;
         };
-        if !is_dir {
+        let expanded = self
+            .sftp
+            .as_ref()
+            .is_some_and(|sftp| sftp.tree.is_expanded(id));
+        if !is_dir || !expanded {
             return;
         }
         let loaded = self
             .shared
             .lock()
             .is_ok_and(|shared| shared.sftp.listings.contains_key(&path));
-        let opened = {
-            let Some(sftp) = self.sftp.as_mut() else {
-                return;
-            };
-            if sftp.expanded.remove(&path) {
-                false
-            } else {
-                sftp.expanded.insert(path.clone());
-                true
-            }
-        };
-        if opened && !loaded {
+        if !loaded {
             let _ = self
                 .actions
                 .send(UiAction::SftpAction(sftp::SftpAction::List(path)));
@@ -214,9 +184,6 @@ impl Root {
         let parent = sftp::parent_path(&path);
         if parent == path {
             return;
-        }
-        if let Some(sftp) = self.sftp.as_mut() {
-            sftp.expanded.clear();
         }
         let _ = self
             .actions
@@ -321,24 +288,14 @@ impl Root {
         }
     }
 
-    /// SFTP 树上的按下：目录行单击展开 / 收起（子项按需拉取）。未命中返回 `false`。
-    pub(super) fn sftp_pointer_down(&mut self, target: Element, cx: &mut Ctx<'_>) -> bool {
-        let hit = self.sftp.as_ref().and_then(|sftp| sftp.hit(target));
-        let Some((id, _, true)) = hit else {
-            return false;
-        };
-        self.sftp_toggle(id, cx);
-        true
-    }
-
     /// SFTP 树上报的动作；不是 SFTP 树的动作返回 `false`。
     pub(super) fn sftp_tree_action(&mut self, action: &TreeAction) -> bool {
         match action {
             TreeAction::Toggled(id) => {
-                // 箭头点击：Tree 已翻转展开态，这里只同步记录并按需拉取。
-                self.sftp_sync_expanded(*id);
+                // Tree 已翻转展开态，这里只在"展开且未加载"时按需拉取子项。
+                self.sftp_on_toggled(*id);
             }
-            TreeAction::Selected(id) => self.sftp_select(*id),
+            TreeAction::Selected { id, .. } => self.sftp_select(*id),
             TreeAction::Dropped {
                 source,
                 target_parent,

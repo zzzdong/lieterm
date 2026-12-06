@@ -549,7 +549,7 @@ fn sftp_tree_expands_and_lazily_lists_directories() {
     let (actions, rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(shared, actions));
+    runtime.mount(Root::new(Arc::clone(&shared), actions));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -578,6 +578,12 @@ fn sftp_tree_expands_and_lazily_lists_directories() {
     };
 
     click_row(&mut runtime, &mut host, "/home");
+    // 行主体单击既展开也选中：目录可被下载按钮取用。
+    assert_eq!(
+        shared.lock().expect("共享状态").sftp.selected.clone(),
+        Some(("/home".to_owned(), true)),
+        "点目录行应同时选中它"
+    );
     let demo = find_exact_text_node(runtime.store(), runtime.store().root(), "demo.txt")
         .expect("文件行仍在");
     assert!(

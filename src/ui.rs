@@ -11,11 +11,8 @@ mod terminal_surface;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
-use std::time::Instant;
 
-use weaveui::dom::{
-    Element, EventFlow, FontSpec, PointerButton, RawCommand, UiEvent, UiEventKind, WidgetId,
-};
+use weaveui::dom::{Element, FontSpec, RawCommand, WidgetId};
 use weaveui::markup::{Built, CustomWidget};
 use weaveui::widget::{
     Component, Ctx, MenuBar, MenuBarAction, MenuItemAction, Shade, TextToken, TreeAction,
@@ -108,7 +105,6 @@ pub struct Root {
     last_tab_label: String,
     last_width: f64,
     last_height: f64,
-    last_click: Option<(Element, Instant)>,
     /// 侧栏会话树里展开着的文件夹名：body 重建后按名字恢复。
     expanded_folders: Vec<String>,
     /// 最近一次同步到 SFTP 树的版本号（后台事件递增）。
@@ -144,7 +140,6 @@ impl Root {
             last_tab_label: String::new(),
             last_width: 0.0,
             last_height: 0.0,
-            last_click: None,
             expanded_folders: Vec::new(),
             last_sftp_rev: 0,
         }
@@ -404,19 +399,6 @@ impl Component for Root {
         self.rebuild_body(cx);
         self.open_dialog(cx);
         root
-    }
-
-    fn on(&mut self, event: &UiEvent, cx: &mut Ctx<'_>) -> EventFlow {
-        if let UiEventKind::PointerDown {
-            button: PointerButton::Primary,
-            ..
-        } = &event.kind
-            && (self.session_pointer_down(event.target, cx)
-                || self.sftp_pointer_down(event.target, cx))
-        {
-            return EventFlow::Handled;
-        }
-        EventFlow::Pass
     }
 
     fn sync(&mut self, cx: &mut Ctx<'_>) {
