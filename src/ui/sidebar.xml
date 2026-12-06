@@ -3,22 +3,18 @@
   <Tabs id="sidebar_tabs" items="会话,SFTP" on-change="SwitchSidebarTab"/>
   <Column id="sidebar_pages" grow="1" gap="6">
     <Column id="session_page" grow="1" gap="6">
-      <Row id="folder_bar" gap="4">
-        <Input id="folder_name" placeholder="文件夹名" grow="1" min-width="110"
+      <Row id="folder_bar" gap="4" align="center">
+        <Input id="folder_name" placeholder="新建文件夹" grow="1" min-width="120"
                on-change="EditFolderName"/>
         <Button id="folder_new" label="+ 文件夹" variant="outline"
-                width="96" shrink="0" on-click="NewFolder"/>
+                on-click="NewFolder"/>
       </Row>
       <Column id="saved_tree" grow="1"/>
       <Button id="new_session" label="+ 新建连接" variant="outline"
               on-click="NewSession"/>
-      <Text id="sidebar_hint"
-            text="工具栏：新建 / 断开 / 清屏 / 侧栏&#10;命令行：发送文本或触发宏"
-            color="@text-color-secondary" font="@font-body-small"/>
     </Column>
     <Column id="sftp_page" grow="1" gap="6" display="none">
-      <Text id="sftp_title" text="SFTP"/>
-      <Row id="sftp_toolbar" gap="2">
+      <Row id="sftp_toolbar" gap="2" align="center">
         <Button id="sftp_up" variant="icon" icon="arrow-up" tooltip="上一层"
                 on-click="SftpUp"/>
         <Button id="sftp_upload" variant="icon" icon="upload" tooltip="上传文件"

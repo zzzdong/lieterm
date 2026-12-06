@@ -268,7 +268,6 @@ fn layout_declares_toolbar_sidebar_tabs_and_command_bar() {
         "新建连接",
         "断开",
         "清屏",
-        "侧栏",
         "SFTP",
         "会话",
         "发送",
@@ -277,6 +276,17 @@ fn layout_declares_toolbar_sidebar_tabs_and_command_bar() {
     ] {
         assert!(has_text(runtime.store(), root, label), "布局缺少 {label}");
     }
+    // 侧栏开关是纯图标按钮，文案只在 tooltip 上。
+    let mut nodes = Vec::new();
+    walk(runtime.store(), root, &mut nodes);
+    assert!(
+        nodes.iter().any(|node| runtime
+            .store()
+            .get(*node)
+            .and_then(|n| n.tooltip())
+            .is_some_and(|tip| tip.contains("侧栏"))),
+        "布局缺少侧栏开关（tooltip）"
+    );
 }
 
 #[test]
@@ -777,11 +787,98 @@ fn double_clicking_a_saved_session_opens_it() {
         runtime.pointer_up(center.x, center.y);
         runtime.run_frame(&mut host, 0.016);
     }
-    match rx.try_recv() {
-        Ok(UiAction::OpenLocal { shell }) => assert_eq!(shell, "pwsh"),
-        Ok(_) => panic!("双击会话只应发起本地连接"),
-        Err(_) => panic!("双击会话应发起连接"),
+    let mut count = 0;
+    while let Ok(action) = rx.try_recv() {
+        assert!(
+            matches!(action, UiAction::OpenLocal { shell } if shell == "pwsh"),
+            "双击只应发起本地连接"
+        );
+        count += 1;
     }
+    assert_eq!(count, 1, "双击应恰好发起一次连接");
+}
+
+/// 点 SFTP 目录箭头（非行主体）应展开一次：Tree 自己翻转，宿主只同步展开记录。
+#[test]
+fn clicking_a_sftp_dir_arrow_expands_it_once() {
+    let mut listings = std::collections::HashMap::new();
+    listings.insert(
+        "/home".to_owned(),
+        vec![SftpEntry {
+            name: "logs".to_owned(),
+            is_dir: true,
+        }],
+    );
+    listings.insert(
+        "/home/logs".to_owned(),
+        vec![SftpEntry {
+            name: "a.log".to_owned(),
+            is_dir: false,
+        }],
+    );
+    let shared = Arc::new(Mutex::new(Shared {
+        screen: Screen::Session,
+        width: 320.0,
+        height: 240.0,
+        sidebar_tab: 1,
+        dialog_open: false,
+        sftp: SftpState {
+            open: true,
+            path: "/home".to_owned(),
+            listings,
+            notice: "就绪".to_owned(),
+            rev: 1,
+            ..SftpState::default()
+        },
+        ..Shared::default()
+    }));
+    let (actions, _rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(320, 240);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::new(shared, actions));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+
+    let root = runtime.store().root();
+    let bounds_of = |runtime: &Runtime, node: Element| {
+        runtime
+            .store()
+            .get(node)
+            .expect("节点存在")
+            .layout()
+            .bounds()
+    };
+    let click_at = |runtime: &mut Runtime, host: &mut NoHost, x: f64, y: f64| {
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.run_frame(host, 0.016);
+    };
+
+    // 根目录初始收起：先点行主体展开，logs 行才可见（隐藏行盒为零，点不到箭头）。
+    let home = find_exact_text_node(runtime.store(), root, "/home").expect("根目录行");
+    let home_row = parent_of(runtime.store(), root, home).expect("根目录行根");
+    let home_center = bounds_of(&runtime, home_row).center();
+    click_at(&mut runtime, &mut host, home_center.x, home_center.y);
+
+    let logs = find_exact_text_node(runtime.store(), root, "logs").expect("目录行");
+    let row = parent_of(runtime.store(), root, logs).expect("目录行根");
+    // 箭头是行的第一个子节点（Div 容器；Chevron Icon 不参与命中）。
+    let arrow = *runtime.store().children(row).first().expect("箭头容器");
+    let arrow_center = bounds_of(&runtime, arrow).center();
+
+    click_at(&mut runtime, &mut host, arrow_center.x, arrow_center.y);
+    let a_log = find_exact_text_node(runtime.store(), root, "a.log").expect("子项存在");
+    assert!(
+        !hidden_by_display(runtime.store(), root, a_log),
+        "点一次箭头应展开目录，子项可见"
+    );
+
+    click_at(&mut runtime, &mut host, arrow_center.x, arrow_center.y);
+    assert!(
+        hidden_by_display(runtime.store(), root, a_log),
+        "再点一次应收起目录"
+    );
 }
 
 /// 连接对话框提供文件夹选择：默认根目录。

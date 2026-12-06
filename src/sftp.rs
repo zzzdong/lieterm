@@ -40,6 +40,11 @@ pub enum SftpAction {
         local: String,
         remote: String,
     },
+    /// 重命名 / 移动远端项（同 SFTP 会话内的 rename，可跨目录）。
+    Rename {
+        old_path: String,
+        new_path: String,
+    },
     Close,
 }
 
@@ -179,6 +184,40 @@ async fn run(
                     Err(err) => {
                         bridge.notify(SshEvent::SftpError(format!("上传目录 {local} 失败：{err}")));
                     }
+                }
+            }
+            SftpAction::Rename { old_path, new_path } => {
+                match sftp.rename(&old_path, &new_path).await {
+                    Ok(()) => {
+                        bridge.notify(SshEvent::SftpNotice(format!(
+                            "已重命名 {} → {}",
+                            old_path, new_path
+                        )));
+                        // 刷新源父目录和目标父目录（两者可能相同 → 只 list 一次）
+                        let old_parent = parent_path(&old_path);
+                        let new_parent = parent_path(&new_path);
+                        let unique_parents = if old_parent == new_parent {
+                            vec![old_parent]
+                        } else {
+                            vec![old_parent, new_parent]
+                        };
+                        for parent in unique_parents {
+                            match list(&sftp, &parent).await {
+                                Ok(entries) => {
+                                    bridge.notify(SshEvent::SftpListing {
+                                        path: parent,
+                                        entries,
+                                    });
+                                }
+                                Err(err) => bridge.notify(SshEvent::SftpError(format!(
+                                    "刷新目录 {parent} 失败：{err}"
+                                ))),
+                            }
+                        }
+                    }
+                    Err(err) => bridge.notify(SshEvent::SftpError(format!(
+                        "重命名 {old_path} → {new_path} 失败：{err}"
+                    ))),
                 }
             }
             SftpAction::Close => break,

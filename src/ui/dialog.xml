@@ -1,6 +1,7 @@
 <Column id="dialog" width="560" padding="16" gap="12"
         bg="@bg-color-container"
-        border="1" border-color="@border-level-1-color" radius="6">
+        border="1" border-color="@border-level-1-color" radius="6"
+        shadow="@shadow-3">
   <Tabs id="dialog_tabs" items="本地终端,SSH" width="526"
         on-change="SwitchDialogTab"/>
   <Column id="local_page" width="526" gap="6">

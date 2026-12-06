@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::Instant;
 
 use weaveui::dom::{
-    AlignItems, Element, EventFlow, FontSpec, Length, OverlaySpec, PointerButton, PointerEvents,
-    RawCommand, Style, UiEvent, UiEventKind,
+    AlignItems, Element, EventFlow, FontSpec, Icon, Length, OverlaySpec, PointerButton,
+    PointerEvents, RawCommand, Style, UiEvent, UiEventKind,
 };
 use weaveui::geom::{Color, Edges};
 use weaveui::markup::{Built, CustomWidget};
@@ -137,11 +137,22 @@ impl SessionTree {
             let mut children = Vec::new();
             for session in saved.iter().filter(|session| session.folder == *folder) {
                 let id = self.id_for(false, &session.name);
-                children.push(TreeNode::leaf(id, session_label(session)));
+                children.push(TreeNode::leaf_ex(
+                    id,
+                    session_label(session),
+                    Some(Icon::Terminal),
+                    true,
+                ));
                 rows.push((id, SessionNode::Session(session.name.clone())));
             }
             let id = self.id_for(true, folder);
-            nodes.push(TreeNode::branch(id, folder.clone(), children));
+            nodes.push(TreeNode::branch_ex(
+                id,
+                folder.clone(),
+                children,
+                Some(Icon::Folder),
+                false,
+            ));
             rows.push((id, SessionNode::Folder(folder.clone())));
         }
         for session in saved
@@ -149,7 +160,12 @@ impl SessionTree {
             .filter(|session| session.folder.is_empty() || !folders.contains(&session.folder))
         {
             let id = self.id_for(false, &session.name);
-            nodes.push(TreeNode::leaf(id, session_label(session)));
+            nodes.push(TreeNode::leaf_ex(
+                id,
+                session_label(session),
+                Some(Icon::Terminal),
+                true,
+            ));
             rows.push((id, SessionNode::Session(session.name.clone())));
         }
         self.rows = rows;
@@ -220,7 +236,7 @@ impl SftpUi {
         let id = self.ids.id(path.to_owned());
         rows.push((id, path.to_owned(), true));
         let Some(entries) = state.entries_of(path) else {
-            return TreeNode::lazy(id, label);
+            return TreeNode::lazy_ex(id, label, Some(Icon::Folder), true);
         };
         let mut children = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -230,10 +246,15 @@ impl SftpUi {
             } else {
                 let child_id = self.ids.id(child.clone());
                 rows.push((child_id, child, false));
-                children.push(TreeNode::leaf(child_id, entry.name.clone()));
+                children.push(TreeNode::leaf_ex(
+                    child_id,
+                    entry.name.clone(),
+                    Some(Icon::Named("file")),
+                    true,
+                ));
             }
         }
-        TreeNode::branch(id, label, children)
+        TreeNode::branch_ex(id, label, children, Some(Icon::Folder), true)
     }
 }
 
@@ -757,8 +778,23 @@ impl Root {
         }
     }
 
-    /// 展开 / 收起远端目录；首次展开时按需拉取子项。
+    /// 行主体单击：Tree 不会自己翻转，由这里翻转后同步展开记录。
+    ///
+    /// 箭头点击不走这里——`Tree::on_command` 已翻转并只上报 `TreeAction::Toggled`，
+    /// 由 [`Self::sftp_sync_expanded`] 收尾；两条路都只翻一次。
     fn sftp_toggle(&mut self, id: u64, cx: &mut Ctx<'_>) {
+        let Some(sftp) = self.sftp.as_mut() else {
+            return;
+        };
+        if !sftp.row(id).is_some_and(|(_, is_dir)| is_dir) {
+            return;
+        }
+        sftp.tree.toggle(cx, id);
+        self.sftp_sync_expanded(id);
+    }
+
+    /// 树的展开态已翻转：同步展开记录，首次展开时按需拉取子项。
+    fn sftp_sync_expanded(&mut self, id: u64) {
         let Some((path, is_dir)) = self.sftp.as_ref().and_then(|sftp| sftp.row(id)) else {
             return;
         };
@@ -773,7 +809,6 @@ impl Root {
             let Some(sftp) = self.sftp.as_mut() else {
                 return;
             };
-            sftp.tree.toggle(cx, id);
             if sftp.expanded.remove(&path) {
                 false
             } else {
@@ -1414,11 +1449,89 @@ impl Component for Root {
                     return true;
                 }
                 TreeAction::Toggled(id) if sftp_from == Some(from) => {
-                    self.sftp_toggle(*id, cx);
+                    // 箭头点击：Tree 已翻转展开态，这里只同步记录并按需拉取。
+                    self.sftp_sync_expanded(*id);
                     return true;
                 }
                 TreeAction::Selected(id) if sftp_from == Some(from) => {
                     self.sftp_select(*id);
+                    return true;
+                }
+                TreeAction::Dropped {
+                    source,
+                    target_parent,
+                } if sessions_from == Some(from) => {
+                    let Some(sidebar) = self.sidebar_ui.as_ref() else {
+                        return false;
+                    };
+                    // 反查 source id → 会话名
+                    let Some((_, SessionNode::Session(name))) =
+                        sidebar.sessions.rows.iter().find(|(id, _)| *id == *source)
+                    else {
+                        return false;
+                    };
+                    // 反查 target_parent → 文件夹名（None = 根级）
+                    let folder_name = match target_parent {
+                        None => String::new(),
+                        Some(tp_id) => {
+                            let Some((_, SessionNode::Folder(fname))) =
+                                sidebar.sessions.rows.iter().find(|(id, _)| *id == *tp_id)
+                            else {
+                                return false;
+                            };
+                            fname.clone()
+                        }
+                    };
+                    // 更新 Shared.saved 并持久化
+                    let mut shared = self.shared.lock().unwrap();
+                    for sess in shared.saved.iter_mut() {
+                        if sess.name == *name {
+                            sess.folder = folder_name;
+                            break;
+                        }
+                    }
+                    save_saved_sessions(&shared.saved).ok();
+                    return true;
+                }
+                TreeAction::Dropped {
+                    source,
+                    target_parent,
+                } if sftp_from == Some(from) => {
+                    // 反查 source → 远端路径
+                    let Some((_, source_path, _)) = self.sftp.as_ref().and_then(|sftp| {
+                        sftp.rows.iter().find(|(id, _, _)| *id == *source).cloned()
+                    }) else {
+                        return false;
+                    };
+                    // 反查 target_parent → 目标父目录路径（None = SFTP 树根目录）
+                    let target_dir = match target_parent {
+                        None => {
+                            // 根级：用 SFTP state.path 作为目标父目录
+                            self.shared.lock().ok().map(|s| s.sftp.path.clone())
+                        }
+                        Some(tp_id) => self.sftp.as_ref().and_then(|sftp| {
+                            sftp.rows
+                                .iter()
+                                .find(|(id, _, _)| *id == *tp_id)
+                                .map(|(_, p, _)| p.clone())
+                        }),
+                    };
+                    let Some(target_dir) = target_dir else {
+                        return false;
+                    };
+                    // 构造新路径
+                    let source_basename = source_path.rsplit('/').next().unwrap_or(&source_path);
+                    let new_path = sftp::join_remote(&target_dir, source_basename);
+                    // 如果源和目标相同就跳过（Tree 内部 move_node 防了自拖/环，但路径拼完可能相同）
+                    if new_path == source_path {
+                        return false;
+                    }
+                    let _ = self
+                        .actions
+                        .send(UiAction::SftpAction(sftp::SftpAction::Rename {
+                            old_path: source_path,
+                            new_path,
+                        }));
                     return true;
                 }
                 _ => return false,
@@ -1540,6 +1653,14 @@ impl Component for Root {
                 && let Some(text) = sidebar.view.control_mut("sftp_notice")
             {
                 text.set_text(cx, &notice);
+                let is_error = notice.starts_with("错误") || notice.starts_with("Error");
+                if is_error {
+                    text.set_color_value(cx, cx.theme().error(Shade::Base));
+                } else if notice.is_empty() {
+                    text.set_color(cx, TextToken::Placeholder);
+                } else {
+                    text.set_color(cx, TextToken::Secondary);
+                }
             }
         }
     }
