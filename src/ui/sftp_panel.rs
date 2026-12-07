@@ -125,11 +125,12 @@ impl Root {
             .unwrap_or_default()
     }
 
-    fn set_sftp_notice(&self, message: impl Into<String>) {
+    fn set_sftp_notice(&mut self, message: impl Into<String>) {
         if let Ok(mut shared) = self.shared.lock() {
             shared.sftp.notice = message.into();
-            shared.sftp.rev += 1;
         }
+        // 谁改状态谁报告失效：提示与树一起刷新，不再走 rev 计数。
+        self.refresh_sftp_tree();
     }
 
     /// 把远端目录缓存推给 SFTP 树；未加载的目录显示成可展开的懒分支。

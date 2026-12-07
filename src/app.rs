@@ -19,7 +19,7 @@ use crate::{
     ssh::SshConnection,
     ssh::{AuthOptions, ConnectOptions},
     term::{self, Terminal},
-    ui::Root,
+    ui::{Root, UiNotice},
 };
 
 /// 本地 shell 选项：(显示名, 命令)。
@@ -157,8 +157,6 @@ pub struct SftpState {
     pub listings: HashMap<String, Vec<SftpEntry>>,
     /// 选中的远端项：完整路径 + 是否目录。
     pub selected: Option<(String, bool)>,
-    /// 目录缓存 / 根目录变化计数；UI 靠它决定何时重建远端树。
-    pub rev: u64,
     pub notice: String,
 }
 
@@ -344,8 +342,6 @@ pub struct Shared {
     pub saved: Vec<SavedSession>,
     /// 侧栏文件夹（顺序即显示顺序）；会话通过 `SavedSession.folder` 归属。
     pub folders: Vec<String>,
-    /// 保存记录 / 文件夹变化计数；Component 靠它对齐会话树。
-    pub saved_rev: u64,
     /// 是否允许系统 IME（默认关闭：终端里输入 ASCII 命令时不该被拼音组合）。
     pub ime: bool,
     /// 连接对话框是否打开（启动时为 true；连接建立后关闭）。
@@ -359,8 +355,6 @@ pub struct Shared {
     pub active: Option<SessionId>,
     /// 下一个会话 id（单调递增，关闭后不复用）。
     pub next_session_id: SessionId,
-    /// 会话列表 / 活动项变化计数，Component 据此重建标签条。
-    pub sessions_rev: u64,
 }
 
 impl Shared {
@@ -386,7 +380,6 @@ impl Default for Shared {
             sidebar_tab: 0,
             saved: Vec::new(),
             folders: Vec::new(),
-            saved_rev: 0,
             ime: false,
             dialog_open: true,
             sftp: SftpState::default(),
@@ -394,7 +387,6 @@ impl Default for Shared {
             sessions: Vec::new(),
             active: None,
             next_session_id: 1,
-            sessions_rev: 0,
         }
     }
 }
@@ -473,6 +465,8 @@ pub struct LietermApp {
     zmodem_dir: Option<PathBuf>,
     /// `LIETERM_LOCAL` 指定的本地 shell：首帧自动进入会话（试验 / 演示用）。
     pending_local: Option<String>,
+    /// `Root` 的跨线程邮箱：`on_frame` 里改完 `Shared` 后投递 [`UiNotice`]。
+    ui_mailbox: Option<weaveui::widget::Mailbox>,
 }
 
 impl LietermApp {
@@ -511,6 +505,14 @@ impl LietermApp {
             last_title: String::new(),
             zmodem_dir: None,
             pending_local,
+            ui_mailbox: None,
+        }
+    }
+
+    /// 把界面相关的状态变化直接报告给 `Root`（「谁改状态谁报告失效」）。
+    fn notify_ui(&self, notice: crate::ui::UiNotice) {
+        if let Some(mailbox) = &self.ui_mailbox {
+            mailbox.send(notice);
         }
     }
 
@@ -571,8 +573,9 @@ impl LietermApp {
             shared.input = input;
             shared.dialog_open = false;
             shared.term_dirty = true;
-            shared.sessions_rev += 1;
         }
+        self.notify_ui(UiNotice::Body);
+        self.notify_ui(UiNotice::Dialog);
         id
     }
 
@@ -597,8 +600,8 @@ impl LietermApp {
             shared.label = label;
             shared.input = input;
             shared.term_dirty = true;
-            shared.sessions_rev += 1;
         }
+        self.notify_ui(UiNotice::Body);
         self.focus_pending = true;
     }
 
@@ -661,8 +664,9 @@ impl LietermApp {
                     should_close_sftp = true;
                 }
             }
-            shared.sessions_rev += 1;
         }
+        self.notify_ui(UiNotice::Body);
+        self.notify_ui(UiNotice::Dialog);
         if should_close_sftp && let Some(actions) = self.sftp_actions.take() {
             let _ = actions.send(SftpAction::Close);
         }
@@ -700,6 +704,7 @@ impl LietermApp {
         if let Ok(mut shared) = self.shared.lock() {
             shared.status = status;
         }
+        self.notify_ui(UiNotice::Status);
     }
 
     /// 启动本地 shell：每个标签有自己的输入通道，事件也带 session id。
@@ -895,7 +900,10 @@ impl AppHandler for LietermApp {
                 }
             }
         }
-        ctx.runtime.mount(root);
+        let handle = ctx.runtime.mount(root);
+        if let Some(root) = ctx.runtime.component_mut::<Root>(handle.id) {
+            self.ui_mailbox = root.mailbox();
+        }
     }
 
     fn window_opened(&mut self, ctx: &mut WindowContext<'_>) {
@@ -917,8 +925,10 @@ impl AppHandler for LietermApp {
 
         let viewport = ctx.runtime.viewport();
         let scale = ctx.runtime.scale();
+        let mut body_dirty = false;
         if let Ok(mut shared) = self.shared.lock() {
             let scale_changed = shared.scale != scale;
+            body_dirty = shared.width != viewport.width || shared.height != viewport.height;
             shared.scale = scale;
             shared.width = viewport.width;
             shared.height = viewport.height;
@@ -928,6 +938,9 @@ impl AppHandler for LietermApp {
                 }
                 shared.term_dirty = true;
             }
+        }
+        if body_dirty {
+            self.notify_ui(UiNotice::Body);
         }
 
         while let Ok(action) = self.actions_rx.try_recv() {
@@ -1006,21 +1019,24 @@ impl AppHandler for LietermApp {
                 SshEvent::Connected(label) => {
                     if session == 0 {
                         self.label(label);
-                    } else if let Ok(mut shared) = self.shared.lock() {
-                        let is_active = shared.active == Some(session);
-                        if let Some(target) =
-                            shared.sessions.iter_mut().find(|item| item.id == session)
-                        {
-                            target.screen = Screen::Session;
-                            target.title = label.clone();
-                            target.dirty = true;
-                            if is_active {
-                                shared.screen = Screen::Session;
-                                shared.label = label;
-                                shared.term_dirty = true;
-                                self.focus_pending = true;
+                    } else {
+                        if let Ok(mut shared) = self.shared.lock() {
+                            let is_active = shared.active == Some(session);
+                            if let Some(target) =
+                                shared.sessions.iter_mut().find(|item| item.id == session)
+                            {
+                                target.screen = Screen::Session;
+                                target.title = label.clone();
+                                target.dirty = true;
+                                if is_active {
+                                    shared.screen = Screen::Session;
+                                    shared.label = label;
+                                    shared.term_dirty = true;
+                                    self.focus_pending = true;
+                                }
                             }
                         }
+                        self.notify_ui(UiNotice::Body);
                     }
                 }
                 SshEvent::Data(bytes) => {
@@ -1049,6 +1065,7 @@ impl AppHandler for LietermApp {
                             shared.label = message;
                         }
                     }
+                    self.notify_ui(UiNotice::Body);
                 }
                 SshEvent::Closed => {
                     if let Ok(mut shared) = self.shared.lock() {
@@ -1069,6 +1086,7 @@ impl AppHandler for LietermApp {
                             }
                         }
                     }
+                    self.notify_ui(UiNotice::Body);
                 }
                 SshEvent::SftpReady { path, entries } => {
                     if let Ok(mut shared) = self.shared.lock() {
@@ -1076,15 +1094,15 @@ impl AppHandler for LietermApp {
                         shared.sftp.listings.insert(path.clone(), entries);
                         shared.sftp.path = path.clone();
                         shared.sftp.selected = None;
-                        shared.sftp.rev += 1;
                         shared.sftp.notice = format!("SFTP 目录：{path}");
                     }
+                    self.notify_ui(UiNotice::Sftp);
                 }
                 SshEvent::SftpListing { path, entries } => {
                     if let Ok(mut shared) = self.shared.lock() {
                         shared.sftp.listings.insert(path, entries);
-                        shared.sftp.rev += 1;
                     }
+                    self.notify_ui(UiNotice::Sftp);
                 }
                 SshEvent::SftpRoot { path, entries } => {
                     if let Ok(mut shared) = self.shared.lock() {
@@ -1092,19 +1110,21 @@ impl AppHandler for LietermApp {
                         shared.sftp.listings.insert(path.clone(), entries);
                         shared.sftp.path = path.clone();
                         shared.sftp.selected = None;
-                        shared.sftp.rev += 1;
                         shared.sftp.notice = path;
                     }
+                    self.notify_ui(UiNotice::Sftp);
                 }
                 SshEvent::SftpNotice(message) => {
                     if let Ok(mut shared) = self.shared.lock() {
                         shared.sftp.notice = message;
                     }
+                    self.notify_ui(UiNotice::Sftp);
                 }
                 SshEvent::SftpError(message) => {
                     if let Ok(mut shared) = self.shared.lock() {
                         shared.sftp.notice = format!("错误：{message}");
                     }
+                    self.notify_ui(UiNotice::Sftp);
                 }
                 SshEvent::ZmodemRequest { upload } => {
                     if upload {

@@ -474,7 +474,6 @@ fn sftp_sidebar_shows_a_remote_tree_with_icon_toolbar() {
             path: "/home".to_owned(),
             listings,
             notice: "就绪".to_owned(),
-            rev: 1,
             ..SftpState::default()
         },
         ..Shared::default()
@@ -541,7 +540,6 @@ fn sftp_tree_expands_and_lazily_lists_directories() {
             path: "/home".to_owned(),
             listings,
             notice: "就绪".to_owned(),
-            rev: 1,
             ..SftpState::default()
         },
         ..Shared::default()
@@ -649,9 +647,19 @@ fn switching_sidebar_tab_keeps_the_terminal_mounted() {
         "初始停在会话页"
     );
 
-    if let Ok(mut shared) = shared.lock() {
-        shared.sidebar_tab = 1;
-    }
+    // 走真实路径：点击侧栏「SFTP」页签（XML on-change → SwitchSidebarTab 动作）。
+    let tab_row = find_exact_text_node(runtime.store(), runtime.store().root(), "SFTP")
+        .and_then(|text| runtime.store().parent_of(text))
+        .expect("SFTP 页签");
+    let tab_center = runtime
+        .store()
+        .get(tab_row)
+        .expect("页签存在")
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(tab_center.x, tab_center.y);
+    runtime.pointer_up(tab_center.x, tab_center.y);
     runtime.run_frame(&mut host, 0.016);
     assert!(
         runtime.store().get(image).is_some(),
@@ -666,9 +674,20 @@ fn switching_sidebar_tab_keeps_the_terminal_mounted() {
         "切到 SFTP 页后工具栏应可见"
     );
 
-    if let Ok(mut shared) = shared.lock() {
-        shared.sidebar_tab = 0;
-    }
+    // 走真实路径：点击「会话」页签切回（在页签容器内找，避开菜单栏同名项）。
+    let tabs_container = runtime.store().parent_of(tab_row).expect("页签容器");
+    let session_tab = find_exact_text_node(runtime.store(), tabs_container, "会话")
+        .and_then(|text| runtime.store().parent_of(text))
+        .expect("会话页签");
+    let session_center = runtime
+        .store()
+        .get(session_tab)
+        .expect("页签存在")
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(session_center.x, session_center.y);
+    runtime.pointer_up(session_center.x, session_center.y);
     runtime.run_frame(&mut host, 0.016);
     assert!(
         runtime.store().get(image).is_some(),
@@ -833,7 +852,6 @@ fn clicking_a_sftp_dir_arrow_expands_it_once() {
             path: "/home".to_owned(),
             listings,
             notice: "就绪".to_owned(),
-            rev: 1,
             ..SftpState::default()
         },
         ..Shared::default()

@@ -101,8 +101,9 @@ cargo run --release
 - 整体使用 `UiTheme::light()` 浅色主题；终端画布本身仍是深色 ANSI 配色。
 - 侧栏“保存的连接”列出 `~/.lieterm/sessions.tsv` 中的记录（不保存密码）；在“新建连接”
   对话框填好信息后点“保存连接”，回到侧栏**双击**该行即可快速连接。
-- 侧栏的 `sidebar_open` / `sidebar_tab` 与保存记录版本 `saved_rev` 都存在 `Shared`，
-  Toolbar 按钮和页签点击只改状态；`Root::tick` 观察到变化才重建工作区，终端像素缓存不受影响。
+- 侧栏的 `sidebar_open` / `sidebar_tab` 存在 `Shared`，Toolbar 按钮和页签点击只改状态；
+  改动方直接失效（页签点击经 XML 动作立即切页、宿主变化经 `UiNotice::Body` 重建工作区），
+  终端像素缓存不受影响。
 - 终端区域顶部是多会话标签条：每个标签一个独立 `Terminal` / 输入通道，点标签切换，
   `+` 打开新建连接；**右键标签**可“复制会话”或“关闭会话”。SSH 复制会话会复用同一份
   连接参数（含认证信息，仅内存）重新建连；本地会话复制复用同一 shell。SSH 标签的右键菜单
@@ -111,13 +112,13 @@ cargo run --release
 - 后台事件由 `Bridge::for_session(id)` 打上会话 id，`Shared::sessions` 是会话状态唯一真源，
   后台数据不会写进当前活动标签。
 - 对话框为左对齐表单 + 右下角按钮（取消 / 保存连接 / 连接）；取消会同步
-  `Shared::dialog_open`，不会被下一帧 `tick` 重新打开。
+  `Shared::dialog_open`，连接建立后宿主经 `UiNotice::Dialog` 把它关掉。
 - 快捷命令行的“发送”把文本加 `\r` 写入会话输入通道；宏按钮发送 `clear` / `date` / `help`。
   未连接时这些按钮无副作用。
 
 ## 迁移后的 weaveui API
 
-全部来自 crates.io 上 weaveui 0.0.1 的公开 API，无本地补丁：
+全部来自本地 path 依赖的 weaveui（`../weaveui`，含 `markup` feature），无本地补丁：
 
 1. `NodeData::TextInput { passive: true, .. }`：只借焦点和键盘，不改文本、不画插入符；
    按键与滚轮以 `RawCommand::Key` / `RawCommand::Wheel` 上报。
@@ -126,8 +127,12 @@ cargo run --release
    重画只登记该节点矩形，不再整窗 damage。
 4. `Ctx::wake_in` + `RawCommand::Timer`：光标闪烁由 Component 自己的定时器驱动，
    精确剩余秒数、失焦即停。
-5. `WindowOpener::redraw(id)`：后台线程安全地把窗口排进重绘；真正的失效由写方上报到
-   `Shared::term_dirty`，Component 在 `tick` 里消费。
+5. `Mailbox`（`Ctx::mailbox()`）：宿主在 `on_frame` 里改完 `Shared` 后投递
+   `UiNotice`，`Root::message` 立即更新界面——没有 rev 计数器，也没有每帧快照 diff；
+   `send` 自带跨线程唤醒，不再需要手工 `WindowOpener::redraw` 通知 UI 状态同步。
+6. `Ctx::request_after_layout` + `Component::after_layout`：终端位图在布局后回调里
+   绘制（此时 bounds 已可用），首帧 / 重建不再需要 `wake_in(0.0)` 补帧。
+7. `MenuItem::build_context`：程序化上下文菜单，免触发器、不占布局。
 
 ## 内存与性能诊断
 

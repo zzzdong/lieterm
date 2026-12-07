@@ -234,8 +234,10 @@ impl Root {
             Some(existing) => *existing = record,
             None => shared.saved.push(record),
         }
-        shared.saved_rev += 1;
         let _ = save_saved_sessions(&shared.saved);
+        drop(shared);
+        // 谁改状态谁报告失效：直接刷新侧栏会话树，不再走 rev 计数。
+        self.refresh_saved_tree();
     }
 
     /// 对话框相关 XML 动作；不是对话框的动作返回 `false`。

@@ -135,7 +135,6 @@ impl Root {
                 return;
             };
             if crate::app::add_folder(&mut shared.folders, &name) {
-                shared.saved_rev += 1;
                 let _ = save_saved_folders(&shared.folders);
                 true
             } else {
@@ -145,6 +144,8 @@ impl Root {
         if !created {
             return;
         }
+        // 谁改状态谁报告失效：直接刷新侧栏会话树，不再走 rev 计数。
+        self.refresh_saved_tree();
         self.folder_name.clear();
         if let Some(sidebar) = self.sidebar_ui.as_mut()
             && let Some(field) = sidebar.view.control_mut("folder_name")

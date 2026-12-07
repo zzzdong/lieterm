@@ -9,9 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use weaveui::dom::{
-    Element, EventFlow, FlexDirection, FontSpec, ImageData, ImageFit, ImageQuality, Length,
-    NodeData, PointerButton, PointerEvents, PositionType, RawCommand, Style, UiEvent, UiEventKind,
-    WidgetId,
+    Element, EventFlow, FlexDirection, FontSpec, ImageData, ImageFit, ImageQuality, NodeData,
+    PointerButton, PositionType, RawCommand, UiEvent, UiEventKind, WidgetId,
 };
 use weaveui::geom::{Color, Edges, Size};
 use weaveui::markup::{self, CustomWidget};
@@ -21,7 +20,6 @@ use crate::app::{Screen, Shared};
 use crate::term::Terminal;
 
 const TIMER_BLINK: u64 = 1;
-const TIMER_RELAYOUT: u64 = 2;
 const BLINK_SECONDS: f64 = 0.53;
 
 /// 被动键盘捕获面：字段固定，只有 IME 开关随 `Shared` 变化。
@@ -57,6 +55,8 @@ pub struct TerminalView {
     cursor_visible: bool,
     /// 正在拖选：按下后在捕获面上移动，抬起结束。
     dragging: bool,
+    /// 有待画内容（终端数据到达 / 选区变化 / 重建后首次绘制）。
+    pending_draw: bool,
 }
 
 impl TerminalView {
@@ -75,6 +75,7 @@ impl TerminalView {
             last_ime: false,
             cursor_visible: true,
             dragging: false,
+            pending_draw: false,
         }
     }
 
@@ -135,14 +136,8 @@ impl Component for TerminalView {
             visual.background = Color::TRANSPARENT
         });
 
-        // 右键菜单挂在画布根下：触发器收起成 0×0，只借用浮层与动作上报。
-        let menu = MenuItem::build(cx, root, "", &["复制"]);
-        let mut hidden = Style::default();
-        hidden.layout.width = Length::px(0.0);
-        hidden.layout.height = Length::px(0.0);
-        hidden.visual.pointer_events = PointerEvents::None;
-        menu.set_trigger_style(cx, hidden, None);
-        self.menu = Some(menu);
+        // 右键菜单是程序化上下文菜单：没有可见触发器，不占布局。
+        self.menu = Some(MenuItem::build_context(cx, &["复制"]));
 
         let in_session = self
             .shared
@@ -189,36 +184,28 @@ impl Component for TerminalView {
         let RawCommand::Timer { tag, .. } = command else {
             return false;
         };
-        match *tag {
-            TIMER_RELAYOUT => {
-                if let Ok(mut shared) = self.shared.lock() {
-                    shared.term_dirty = true;
-                }
-                true
-            }
-            TIMER_BLINK => {
-                let in_session = self
-                    .shared
-                    .lock()
-                    .map(|shared| shared.screen == Screen::Session)
-                    .unwrap_or(false);
-                if !in_session {
-                    return true;
-                }
-                self.cursor_visible = !self.cursor_visible;
-                if let Some(terminal) = self.active_terminal()
-                    && let Ok(mut terminal) = terminal.lock()
-                {
-                    terminal.set_cursor_visible(self.cursor_visible);
-                }
-                if let Ok(mut shared) = self.shared.lock() {
-                    shared.term_dirty = true;
-                }
-                cx.wake_in(BLINK_SECONDS, TIMER_BLINK);
-                true
-            }
-            _ => false,
+        if *tag != TIMER_BLINK {
+            return false;
         }
+        let in_session = self
+            .shared
+            .lock()
+            .map(|shared| shared.screen == Screen::Session)
+            .unwrap_or(false);
+        if !in_session {
+            return true;
+        }
+        self.cursor_visible = !self.cursor_visible;
+        if let Some(terminal) = self.active_terminal()
+            && let Ok(mut terminal) = terminal.lock()
+        {
+            terminal.set_cursor_visible(self.cursor_visible);
+        }
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.term_dirty = true;
+        }
+        cx.wake_in(BLINK_SECONDS, TIMER_BLINK);
+        true
     }
 
     fn on_child_action(
@@ -287,16 +274,14 @@ impl Component for TerminalView {
     }
 
     fn tick(&mut self, _dt: f64, cx: &mut Ctx<'_>) {
-        let (screen, ime, scale, dirty, session_count) = {
+        let (screen, ime, dirty) = {
             let Ok(mut shared) = self.shared.lock() else {
                 return;
             };
             (
                 shared.screen,
                 shared.ime,
-                shared.scale.max(0.01),
                 std::mem::take(&mut shared.term_dirty),
-                shared.sessions.len(),
             )
         };
         if ime != self.last_ime {
@@ -304,24 +289,40 @@ impl Component for TerminalView {
             cx.set_data(self.capture, capture_data(ime));
         }
         if screen != Screen::Session {
+            self.pending_draw = false;
             return;
         }
+        if dirty {
+            self.pending_draw = true;
+        }
+        // tick 先于布局：带 bounds 的绘制挪到布局后回调。会话内每帧请求——
+        // 纯 resize（无新数据）也只有回调里能发现尺寸变化。
+        cx.request_after_layout();
+    }
+
+    fn after_layout(&mut self, cx: &mut Ctx<'_>) {
         let Some(terminal) = self.active_terminal() else {
+            self.pending_draw = false;
             return;
+        };
+        let (scale, session_count) = {
+            let shared = self.shared.lock().expect("shared lock");
+            (shared.scale.max(0.01), shared.sessions.len())
         };
         let size = cx
             .bounds(self.image)
             .map(|rect| Size::new(rect.width(), rect.height()))
             .unwrap_or_else(|| Size::new(0.0, 0.0));
         if size.width < 1.0 || size.height < 1.0 {
-            // `tick` 先于布局：首帧 / 刚重建时还没有可用矩形，补一帧再画。
-            cx.wake_in(0.0, TIMER_RELAYOUT);
+            // 刚重建但布局仍未给出可用矩形：下一帧布局后再试（等价旧的补帧循环）。
+            cx.request_after_layout();
             return;
         }
         let size_changed = size != self.last_size || scale != self.last_scale;
-        if !dirty && !size_changed {
+        if !self.pending_draw && !size_changed {
             return;
         }
+        self.pending_draw = false;
         let px_width = (size.width * scale).round().max(1.0) as u32;
         let px_height = (size.height * scale).round().max(1.0) as u32;
         let (cols, rows) = terminal

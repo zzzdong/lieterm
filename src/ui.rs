@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use weaveui::dom::{Element, FontSpec, RawCommand, WidgetId};
 use weaveui::markup::{Built, CustomWidget};
 use weaveui::widget::{
-    Component, Ctx, MenuBar, MenuBarAction, MenuItemAction, Shade, TextToken, TreeAction,
+    Component, Ctx, Mailbox, MenuBar, MenuBarAction, MenuItemAction, Shade, TextToken, TreeAction,
 };
 
 use crate::app::{Screen, SessionId, Shared, UiAction};
@@ -26,7 +26,6 @@ use sidebar::{SidebarUi, show_sidebar_page};
 use terminal_surface::TerminalSurface;
 
 const MENUBAR_HEIGHT: f64 = 28.0;
-const TIMER_RELAYOUT: u64 = 2;
 
 const TERMINAL_XML: &str = include_str!("ui/terminal.xml");
 const SHELL_XML: &str = include_str!("ui/shell.xml");
@@ -38,6 +37,24 @@ const MENUS: &[(&str, &[&str])] = &[
     ("会话", &["清屏", "断开", "SFTP 侧边栏"]),
     ("帮助", &["关于"]),
 ];
+
+/// 宿主（`LietermApp`）在帧边界把 `Shared` 的变化直接报告给 `Root` 的消息。
+///
+/// 「谁改状态谁报告失效」：宿主在 `on_frame` 里改完 `Shared` 后投递对应通知，
+/// `Root::message` 立即更新界面——不再需要 rev 计数器与每帧快照 diff。
+/// 消息经 weaveui 的跨线程 [`Mailbox`](weaveui::widget::Mailbox) 投递，帧内
+/// 「事件之后、命令之前」送达。
+#[derive(Debug, Clone)]
+pub enum UiNotice {
+    /// 工作区状态变化（Screen / 会话列表 / 活动项 / 侧栏开合 / 窗口尺寸）：重建 body。
+    Body,
+    /// SFTP 树数据或提示文本变化：刷新 SFTP 树与提示行。
+    Sftp,
+    /// 连接对话框开合变化：按 `Shared::dialog_open` 打开或关闭。
+    Dialog,
+    /// 状态栏文本变化：按 `Shared::status` 重写状态栏。
+    Status,
+}
 
 /// 树 id 发号：同一业务 key 在重建前后拿到同一个 id（展开态 / 选中项靠它保持）。
 #[derive(Default)]
@@ -96,19 +113,10 @@ pub struct Root {
     dialog: Option<DialogUi>,
     sftp: Option<SftpUi>,
 
-    last_screen: Screen,
-    last_sidebar_open: bool,
-    last_sidebar_tab: usize,
-    last_saved_rev: u64,
-    last_sessions_rev: u64,
-    last_status: String,
-    last_tab_label: String,
-    last_width: f64,
-    last_height: f64,
+    /// 本实例的跨线程邮箱：宿主经它投递 [`UiNotice`]。
+    mailbox: Option<Mailbox>,
     /// 侧栏会话树里展开着的文件夹名：body 重建后按名字恢复。
     expanded_folders: Vec<String>,
-    /// 最近一次同步到 SFTP 树的版本号（后台事件递增）。
-    last_sftp_rev: u64,
 }
 
 impl Root {
@@ -131,18 +139,15 @@ impl Root {
             sidebar_ui: None,
             dialog: None,
             sftp: None,
-            last_screen: Screen::Idle,
-            last_sidebar_open: false,
-            last_sidebar_tab: 0,
-            last_saved_rev: 0,
-            last_sessions_rev: 0,
-            last_status: String::new(),
-            last_tab_label: String::new(),
-            last_width: 0.0,
-            last_height: 0.0,
+            mailbox: None,
             expanded_folders: Vec::new(),
-            last_sftp_rev: 0,
         }
+    }
+
+    /// 本实例的邮箱；宿主在挂载后取走并存住，用它投递 [`UiNotice`]。
+    #[must_use]
+    pub fn mailbox(&self) -> Option<Mailbox> {
+        self.mailbox.clone()
     }
 
     /// 启动参数：连接对话框默认把本地 shell 选中项留在 `index`。
@@ -245,6 +250,8 @@ impl Root {
                 if let Ok(mut shared) = self.shared.lock() {
                     shared.sidebar_open = !shared.sidebar_open;
                 }
+                // 谁改状态谁报告失效：侧栏开合直接重建工作区，不等下一帧 diff。
+                self.rebuild_body(cx);
             }
             "ToggleSftp" => self.toggle_sftp(),
             "EditCommand" => {
@@ -273,10 +280,14 @@ impl Root {
                 self.send_text(text, true);
             }
             "SwitchSidebarTab" => {
-                if let Some(index) = index
-                    && let Ok(mut shared) = self.shared.lock()
-                {
-                    shared.sidebar_tab = index;
+                if let Some(index) = index {
+                    if let Ok(mut shared) = self.shared.lock() {
+                        shared.sidebar_tab = index;
+                    }
+                    // 侧栏两页只切 display：重建 body 会重挂终端并造成闪烁。
+                    if let Some(sidebar) = self.sidebar_ui.as_mut() {
+                        show_sidebar_page(cx, &mut sidebar.view, index);
+                    }
                 }
             }
             _ => return false,
@@ -292,15 +303,9 @@ impl Root {
         self.terminal_surface = None;
         self.sftp = None;
         self.sidebar_ui = None;
-        let (screen, sidebar_open, sidebar_tab, width, height) = {
+        let (screen, sidebar_open, sidebar_tab) = {
             let shared = self.shared.lock().expect("shared lock");
-            (
-                shared.screen,
-                shared.sidebar_open,
-                shared.sidebar_tab,
-                shared.width.max(1.0),
-                shared.height.max(1.0),
-            )
+            (shared.screen, shared.sidebar_open, shared.sidebar_tab)
         };
 
         if sidebar_open {
@@ -333,14 +338,9 @@ impl Root {
         }
         if let Ok(mut shared) = self.shared.lock() {
             shared.term_dirty = true;
-            self.last_saved_rev = shared.saved_rev;
-            self.last_sessions_rev = shared.sessions_rev;
         }
-        self.last_screen = screen;
-        self.last_sidebar_open = sidebar_open;
-        self.last_sidebar_tab = sidebar_tab;
-        self.last_width = width;
-        self.last_height = height;
+        // 初始 SFTP 提示文本：树在 build_sidebar 里刷新，提示行在这里对齐。
+        self.sync_sftp_notice(cx);
     }
 
     /// 终端按键：有活动会话就按原样编码送出，没会话不拦。
@@ -395,9 +395,19 @@ impl Component for Root {
         self.body = built.node("body");
         self.status = built.node("status");
         self.shell_view = Some(built);
+        self.mailbox = Some(cx.mailbox());
 
         self.rebuild_body(cx);
-        self.open_dialog(cx);
+        // 对话框开合的唯一事实是 `Shared::dialog_open`：build 期一次性对齐，
+        // 之后的开关变化由宿主经 `UiNotice::Dialog` 报告。
+        if self
+            .shared
+            .lock()
+            .map(|shared| shared.dialog_open)
+            .unwrap_or(false)
+        {
+            self.open_dialog(cx);
+        }
         root
     }
 
@@ -414,15 +424,6 @@ impl Component for Root {
     }
 
     fn command(&mut self, command: &RawCommand, cx: &mut Ctx<'_>) -> bool {
-        if let RawCommand::Timer { tag, .. } = command
-            && *tag == TIMER_RELAYOUT
-        {
-            if let Ok(mut shared) = self.shared.lock() {
-                shared.term_dirty = true;
-            }
-            return true;
-        }
-
         if let RawCommand::ContextClick { key, x, y, .. } = command
             && self.open_tab_context_menu(*key, *x, *y, cx)
         {
@@ -491,59 +492,50 @@ impl Component for Root {
         false
     }
 
+    fn message(&mut self, msg: &mut dyn std::any::Any, cx: &mut Ctx<'_>) -> bool {
+        let Some(notice) = msg.downcast_ref::<UiNotice>() else {
+            return false;
+        };
+        match notice {
+            UiNotice::Body => self.rebuild_body(cx),
+            UiNotice::Sftp => {
+                self.refresh_sftp_tree();
+                self.sync_sftp_notice(cx);
+            }
+            UiNotice::Dialog => {
+                let open = self
+                    .shared
+                    .lock()
+                    .map(|shared| shared.dialog_open)
+                    .unwrap_or(false);
+                if open && self.dialog.is_none() {
+                    self.open_dialog(cx);
+                } else if !open && self.dialog.is_some() {
+                    self.close_dialog(cx);
+                }
+            }
+            UiNotice::Status => {
+                let status = self
+                    .shared
+                    .lock()
+                    .map(|shared| shared.status.clone())
+                    .unwrap_or_default();
+                cx.set_text(self.status, status);
+            }
+        }
+        true
+    }
+
+    /// 幂等重写外壳按钮态：只由 `Shared` 当前值决定，没有快照 diff。
     fn tick(&mut self, _dt: f64, cx: &mut Ctx<'_>) {
-        let (
-            screen,
-            sftp_open,
-            sidebar_open,
-            sidebar_tab,
-            saved_rev,
-            sessions_rev,
-            width,
-            height,
-            status,
-            label,
-            dialog_open,
-        ) = {
+        let (sftp_open, sidebar_open, connected) = {
             let shared = self.shared.lock().expect("shared lock");
             (
-                shared.screen,
                 shared.sftp.open,
                 shared.sidebar_open,
-                shared.sidebar_tab,
-                shared.saved_rev,
-                shared.sessions_rev,
-                shared.width.max(1.0),
-                shared.height.max(1.0),
-                shared.status.clone(),
-                shared.label.clone(),
-                shared.dialog_open,
+                shared.screen == Screen::Session,
             )
         };
-        if screen != self.last_screen
-            || sidebar_open != self.last_sidebar_open
-            || sessions_rev != self.last_sessions_rev
-            || width != self.last_width
-            || height != self.last_height
-        {
-            self.rebuild_body(cx);
-        } else if sidebar_tab != self.last_sidebar_tab {
-            // 侧栏两页只切 display：重建 body 会重挂终端并造成闪烁。
-            self.last_sidebar_tab = sidebar_tab;
-            if let Some(sidebar) = self.sidebar_ui.as_mut() {
-                show_sidebar_page(cx, &mut sidebar.view, sidebar_tab);
-            }
-        }
-        if saved_rev != self.last_saved_rev {
-            self.last_saved_rev = saved_rev;
-            if sidebar_open {
-                self.refresh_saved_tree();
-            }
-        }
-        if status != self.last_status {
-            self.last_status = status.clone();
-            cx.set_text(self.status, status);
-        }
         if let Some(shell) = &mut self.shell_view {
             if let Some(button) = shell.control_mut("sidebar") {
                 button.set_active(cx, sidebar_open);
@@ -551,7 +543,6 @@ impl Component for Root {
             if let Some(button) = shell.control_mut("sftp") {
                 button.set_active(cx, sftp_open);
             }
-            let connected = screen == Screen::Session;
             if let Some(button) = shell.control_mut("disconnect") {
                 button.set_enabled(cx, connected);
             }
@@ -559,40 +550,31 @@ impl Component for Root {
                 button.set_enabled(cx, connected);
             }
         }
-        if label != self.last_tab_label {
-            self.last_tab_label = label.clone();
-        }
-        if dialog_open && self.dialog.is_none() {
-            self.open_dialog(cx);
-        } else if !dialog_open && self.dialog.is_some() {
-            self.close_dialog(cx);
-        }
-        if self.sftp.is_some() {
-            let (rev, notice) = {
-                let shared = self.shared.lock().expect("shared lock");
-                (shared.sftp.rev, shared.sftp.notice.clone())
-            };
-            if rev != self.last_sftp_rev {
-                self.last_sftp_rev = rev;
-                self.refresh_sftp_tree();
-            }
-            if let Some(sidebar) = self.sidebar_ui.as_mut()
-                && let Some(text) = sidebar.view.control_mut("sftp_notice")
-            {
-                text.set_text(cx, &notice);
-                if notice.starts_with("错误") || notice.starts_with("Error") {
-                    text.set_color_value(cx, cx.theme().error(Shade::Base));
-                } else if notice.is_empty() {
-                    text.set_color(cx, TextToken::Placeholder);
-                } else {
-                    text.set_color(cx, TextToken::Secondary);
-                }
-            }
-        }
     }
 }
 
 impl Root {
+    /// 把 SFTP 提示文本写进侧栏；颜色按内容分档。
+    fn sync_sftp_notice(&mut self, cx: &mut Ctx<'_>) {
+        let notice = self
+            .shared
+            .lock()
+            .map(|shared| shared.sftp.notice.clone())
+            .unwrap_or_default();
+        if let Some(sidebar) = self.sidebar_ui.as_mut()
+            && let Some(text) = sidebar.view.control_mut("sftp_notice")
+        {
+            text.set_text(cx, &notice);
+            if notice.starts_with("错误") || notice.starts_with("Error") {
+                text.set_color_value(cx, cx.theme().error(Shade::Base));
+            } else if notice.is_empty() {
+                text.set_color(cx, TextToken::Placeholder);
+            } else {
+                text.set_color(cx, TextToken::Secondary);
+            }
+        }
+    }
+
     /// 会话树的实例 id（没建侧栏时为空）。
     fn session_tree_id(&self, cx: &Ctx<'_>) -> Option<WidgetId> {
         self.sidebar_ui.as_ref().map(|sidebar| sidebar.tree_id(cx))
