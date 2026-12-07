@@ -1,9 +1,9 @@
 //! alacritty_terminal 内核 + weaveui 光栅化：终端网格 → 一张 RGBA 位图。
 //!
 //! 不走 weaveui 的 Component 声明树逐格绘制（那样拿不到单元格背景色），而是自己拼一帧
-//! `render::Scene`，用 weaveui 的 VelloPixmapRenderer 光栅化，再交给
-//! `Runtime::set_background_image` 按 1:1 铺底。字体、颜色、场景 IR 全部复用 weaveui，
-//! 自有代码只负责终端语义。
+//! `render::Scene`，用 weaveui 的 VelloPixmapRenderer 光栅化成 RGBA 位图，再经
+//! `TerminalView` 挂为 `NodeData::Image`（`ImageFit::Fill`）并只损伤该节点矩形。
+//! 字体、颜色、场景 IR 全部复用 weaveui，自有代码只负责终端语义。
 
 use std::sync::{Arc, Mutex};
 
