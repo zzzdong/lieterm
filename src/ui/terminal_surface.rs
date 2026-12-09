@@ -1,117 +1,161 @@
 //! 终端画面：布局内的图像节点、会话标签栏与标签右键菜单。
+//!
+//! 标签栏是增量的：会话集合变化时只增删 / 重排页签行，不再整块重建工作区。
 
-use weaveui::dom::{AlignItems, Cursor, Element, FontSpec, Length, PointerEvents, Style, WidgetId};
+use weaveui::dom::{
+    AlignItems, Cursor, Element, FlexDirection, FontSpec, Length, NodeData, PointerEvents, WidgetId,
+};
 use weaveui::geom::{Color, Edges};
 use weaveui::markup::Built;
-use weaveui::widget::{BgToken, Ctx, MenuItem, Row, Shade, TextToken};
+use weaveui::widget::{BgToken, Ctx, MenuItem, Shade, Text, TextToken};
 
 use super::Root;
-use crate::app::{SessionId, SessionKind, UiAction};
+use crate::app::UiAction;
+use crate::session::{SessionId, SessionKind};
+
+/// 一个会话标签：命中节点、文案句柄与所属会话。
+struct TabRow {
+    id: SessionId,
+    row: Element,
+    label: Text,
+}
 
 /// 终端画面：布局内的图像节点 + 覆盖其上的被动键盘捕获面 + 标签右键菜单。
 pub(super) struct TerminalSurface {
     pub(super) root: Element,
     pub(super) view: Built,
-    /// 每个会话标签的命中节点与所属会话。
-    tabs: Vec<(Element, SessionId)>,
+    tab_items: Element,
+    tabs: Vec<TabRow>,
     context_menu_local: MenuItem,
     context_menu_ssh: MenuItem,
     /// 右键菜单打开时指向的会话（选中菜单项后再回查）。
     context_target: Option<SessionId>,
 }
 
-impl Root {
-    pub(super) fn build_terminal(&self, cx: &mut Ctx<'_>, parent: Element) -> TerminalSurface {
+impl TerminalSurface {
+    pub(super) fn build(cx: &mut Ctx<'_>, parent: Element) -> Self {
         let built = weaveui::markup::build_in(cx, parent, super::TERMINAL_XML);
         let root = built.root();
         let tab_items = built.node("tab_items");
-
-        let sessions = self
-            .shared
-            .lock()
-            .map(|shared| {
-                shared
-                    .sessions
-                    .iter()
-                    .map(|session| {
-                        (
-                            session.id,
-                            session.title.clone(),
-                            Some(session.id) == shared.active,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let mut tabs = Vec::new();
-        for (index, (id, title, active)) in sessions.iter().enumerate() {
-            let tab_bg = if *active {
-                cx.theme().bg(BgToken::Component)
-            } else {
-                Color::TRANSPARENT
-            };
-            let border = cx.theme().brand(Shade::Base);
-            let tab_border = if *active {
-                Edges::new(0.0, 0.0, 2.0, 0.0)
-            } else {
-                Edges::all(0.0)
-            };
-            let tab = Row::build(cx, tab_items, 0.0)
-                .with_align(cx, AlignItems::Center)
-                .with_height(cx, Some(26.0))
-                .with_padding(cx, Edges::new(0.0, 10.0, 0.0, 10.0))
-                .with_background(cx, tab_bg)
-                .with_border(cx, tab_border)
-                .with_border_color(cx, border)
-                .with_cursor(cx, Cursor::Pointer)
-                .root;
-            let label = if title.is_empty() {
-                format!("会话 {}", index + 1)
-            } else {
-                title.clone()
-            };
-            let label_node = weaveui::widget::Text::build(
-                cx,
-                tab,
-                label,
-                FontSpec {
-                    size: 12.0,
-                    ..FontSpec::default()
-                },
-            );
-            let label_color = if *active {
-                TextToken::Primary
-            } else {
-                TextToken::Secondary
-            };
-            label_node.set_color(cx, label_color);
-            label_node.set_pointer_events(cx, PointerEvents::None);
-            tabs.push((tab, *id));
-        }
-        let context_menu_local = MenuItem::build(cx, root, "", &["复制会话", "关闭会话"]);
-        let context_menu_ssh = MenuItem::build(
-            cx,
-            root,
-            "",
-            &["复制会话", "复制 Channel（复用连接）", "关闭会话"],
-        );
-        let mut hidden = Style::default();
-        hidden.layout.width = Length::px(0.0);
-        hidden.layout.height = Length::px(0.0);
-        hidden.visual.pointer_events = PointerEvents::None;
-        context_menu_local.set_trigger_style(cx, hidden.clone(), None);
-        context_menu_ssh.set_trigger_style(cx, hidden, None);
-
-        TerminalSurface {
+        let context_menu_local = MenuItem::build_context(cx, &["复制会话", "关闭会话"]);
+        let context_menu_ssh =
+            MenuItem::build_context(cx, &["复制会话", "复制 Channel（复用连接）", "关闭会话"]);
+        Self {
             root,
             view: built,
-            tabs,
+            tab_items,
+            tabs: Vec::new(),
             context_menu_local,
             context_menu_ssh,
             context_target: None,
         }
     }
 
+    /// 把标签栏对齐到当前会话集合：同序时只更新文案与样式，变化时增量增删。
+    pub(super) fn sync_tabs(&mut self, cx: &mut Ctx<'_>, sessions: &[(SessionId, String, bool)]) {
+        let mut old = std::mem::take(&mut self.tabs);
+        let same_order = old.len() == sessions.len()
+            && old
+                .iter()
+                .zip(sessions)
+                .all(|(tab, (id, ..))| tab.id == *id);
+        if same_order {
+            for (tab, (_, title, active)) in old.iter_mut().zip(sessions) {
+                update_tab(cx, tab, title, *active);
+            }
+            self.tabs = old;
+            return;
+        }
+
+        let mut tabs = Vec::with_capacity(sessions.len());
+        for (id, title, active) in sessions {
+            let existing = old
+                .iter()
+                .position(|tab| tab.id == *id)
+                .map(|position| old.remove(position));
+            let mut tab = existing.unwrap_or_else(|| TabRow::build(cx, self.tab_items, *id));
+            // 按目标顺序重挂：rows 在 `tab_items` 下的 DOM 顺序就是标签顺序。
+            cx.append(self.tab_items, tab.row);
+            update_tab(cx, &mut tab, title, *active);
+            tabs.push(tab);
+        }
+        for leftover in old {
+            cx.remove(leftover.row);
+        }
+        self.tabs = tabs;
+    }
+
+    fn tab_id(&self, node: Element) -> Option<SessionId> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.row == node)
+            .map(|tab| tab.id)
+    }
+}
+
+impl TabRow {
+    fn build(cx: &mut Ctx<'_>, parent: Element, id: SessionId) -> Self {
+        let row = cx.create_child(parent, NodeData::Div);
+        let label = Text::build(
+            cx,
+            row,
+            "",
+            FontSpec {
+                size: 12.0,
+                ..FontSpec::default()
+            },
+        );
+        label.set_pointer_events(cx, PointerEvents::None);
+        Self { id, row, label }
+    }
+}
+
+fn update_tab(cx: &mut Ctx<'_>, tab: &mut TabRow, title: &str, active: bool) {
+    let label = if title.is_empty() {
+        format!("会话 {}", tab.id)
+    } else {
+        title.to_owned()
+    };
+    tab.label.set_text(cx, label);
+    apply_tab_style(cx, tab, active);
+}
+
+fn apply_tab_style(cx: &mut Ctx<'_>, tab: &TabRow, active: bool) {
+    let theme = cx.theme();
+    let background = if active {
+        theme.bg(BgToken::Component)
+    } else {
+        Color::TRANSPARENT
+    };
+    let border = theme.brand(Shade::Base);
+    let edges = if active {
+        Edges::new(0.0, 0.0, 2.0, 0.0)
+    } else {
+        Edges::all(0.0)
+    };
+    cx.edit_layout(tab.row, |layout| {
+        layout.direction = FlexDirection::Row;
+        layout.align_items = AlignItems::Center;
+        layout.height = Length::px(26.0);
+        layout.padding = Edges::new(0.0, 10.0, 0.0, 10.0);
+        layout.border = edges;
+    });
+    cx.edit_visual(tab.row, |visual| {
+        visual.background = background;
+        visual.border_color = border;
+        visual.cursor = Cursor::Pointer;
+    });
+    tab.label.set_color(
+        cx,
+        if active {
+            TextToken::Primary
+        } else {
+            TextToken::Secondary
+        },
+    );
+}
+
+impl Root {
     /// 标签上的次键点击：按会话类型开对应的上下文菜单。
     pub(super) fn open_tab_context_menu(
         &mut self,
@@ -123,10 +167,9 @@ impl Root {
         let Some(surface) = self.terminal_surface.as_mut() else {
             return false;
         };
-        let Some((_, id)) = surface.tabs.iter().find(|(node, _)| *node == key) else {
+        let Some(id) = surface.tab_id(key) else {
             return false;
         };
-        let id = *id;
         let is_ssh = self.shared.lock().is_ok_and(|shared| {
             shared
                 .sessions
@@ -148,8 +191,7 @@ impl Root {
         let Some(id) = self
             .terminal_surface
             .as_ref()
-            .and_then(|surface| surface.tabs.iter().find(|(node, _)| *node == key))
-            .map(|(_, id)| *id)
+            .and_then(|surface| surface.tab_id(key))
         else {
             return false;
         };

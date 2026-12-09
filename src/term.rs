@@ -293,6 +293,11 @@ impl Terminal {
         self.term.scroll_display(Scroll::Delta(lines));
     }
 
+    /// 当前回滚偏移（0 = 停在屏幕底部，正 = 向上翻）。
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
     /// 逻辑坐标（相对画面左上角）落到哪个格：行是网格绝对行，滚动后依然对得上。
     #[must_use]
     pub fn position_at(&self, x: f64, y: f64) -> SelectionPoint {
@@ -364,14 +369,7 @@ impl Terminal {
     }
 
     /// 按设备像素重画整屏；`scale` 是逻辑像素到设备像素的比例。
-    pub fn render(
-        &mut self,
-        px_width: u32,
-        px_height: u32,
-        scale: f64,
-        top_inset: f64,
-        left_inset: f64,
-    ) {
+    pub fn render(&mut self, px_width: u32, px_height: u32, scale: f64) {
         let px_width = px_width.max(1);
         let px_height = px_height.max(1);
         let cw = (self.font.cell_width * scale).max(1.0);
@@ -410,8 +408,8 @@ impl Terminal {
             if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
             }
-            let mut fg = to_zzz_color(cell.fg, DEFAULT_FG);
-            let mut bg = to_zzz_color(cell.bg, DEFAULT_BG);
+            let mut fg = to_color(cell.fg, DEFAULT_FG);
+            let mut bg = to_color(cell.bg, DEFAULT_BG);
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -439,7 +437,7 @@ impl Terminal {
         }
 
         for (row_index, cells) in rows.iter().enumerate() {
-            let y = top_inset + row_index as f64 * ch;
+            let y = row_index as f64 * ch;
             // 背景：按**列位置**合并相邻同色（宽字符占两格），避免每格一个图元。
             let mut start = 0usize;
             while start < cells.len() {
@@ -455,7 +453,7 @@ impl Terminal {
                     // `geom::rect` 是「左上角 + 宽高」，不是 min/max。
                     let first = &cells[start];
                     let last = &cells[end - 1];
-                    let x = left_inset + first.col as f64 * cw;
+                    let x = first.col as f64 * cw;
                     let width = (last.col + last.width - first.col) as f64 * cw;
                     let area = rect(x, y, width, ch);
                     scene.push_node(SceneNode::new(Element::rect(
@@ -483,12 +481,7 @@ impl Terminal {
                             SELECTION_BG[2],
                             SELECTION_BG[3],
                         );
-                        let area = rect(
-                            left_inset + from as f64 * cw,
-                            y,
-                            (to - from + 1) as f64 * cw,
-                            ch,
-                        );
+                        let area = rect(from as f64 * cw, y, (to - from + 1) as f64 * cw, ch);
                         scene.push_node(SceneNode::new(Element::rect(
                             area,
                             FillStrokeStyle::fill(color),
@@ -508,7 +501,7 @@ impl Terminal {
                     let style = cell_style(&base, cell.fg, cell.flags);
                     scene.push_node(SceneNode::new(Element::rich_text(
                         vec![RichSpan::new(cell.ch.to_string(), style)],
-                        Point::new(left_inset + cell.col as f64 * cw, y),
+                        Point::new(cell.col as f64 * cw, y),
                         base.clone(),
                     )));
                     index += 1;
@@ -530,7 +523,7 @@ impl Terminal {
                 let style = cell_style(&base, cell.fg, cell.flags);
                 scene.push_node(SceneNode::new(Element::rich_text(
                     vec![RichSpan::new(text, style)],
-                    Point::new(left_inset + cells[start].col as f64 * cw, y),
+                    Point::new(cells[start].col as f64 * cw, y),
                     base.clone(),
                 )));
             }
@@ -540,9 +533,9 @@ impl Terminal {
         if self.cursor_visible && cursor.shape != CursorShape::Hidden {
             let row = cursor.point.line.0 + offset as i32;
             if row >= 0 && (row as usize) < visible_rows {
-                let x = left_inset + cursor.point.column.0 as f64 * cw;
+                let x = cursor.point.column.0 as f64 * cw;
                 // 光标按字形墨迹带（而不是整格）画：块光标不该比文字高、也不该偏下。
-                let ink_top = top_inset + row as f64 * ch + self.text_top * scale;
+                let ink_top = row as f64 * ch + self.text_top * scale;
                 let ink_height = (self.text_height * scale).max(1.0);
                 let area = match cursor.shape {
                     CursorShape::Underline => {
@@ -612,7 +605,7 @@ fn blend(fg: Color, bg: Color, alpha: f64) -> Color {
     Color::rgb(mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]))
 }
 
-fn to_zzz_color(color: AnsiColor, default: [u8; 3]) -> Color {
+fn to_color(color: AnsiColor, default: [u8; 3]) -> Color {
     fn array(rgb: [u8; 3]) -> Color {
         Color::rgb(rgb[0], rgb[1], rgb[2])
     }
@@ -711,15 +704,15 @@ mod tests {
     #[test]
     fn ansi_palette_is_stable() {
         assert_eq!(
-            to_zzz_color(AnsiColor::Named(NamedColor::Red), DEFAULT_FG),
+            to_color(AnsiColor::Named(NamedColor::Red), DEFAULT_FG),
             Color::rgb(0xb5, 0x47, 0x47)
         );
         assert_eq!(
-            to_zzz_color(AnsiColor::Indexed(16), DEFAULT_FG),
+            to_color(AnsiColor::Indexed(16), DEFAULT_FG),
             Color::rgb(0, 0, 0)
         );
         assert_eq!(
-            to_zzz_color(AnsiColor::Indexed(255), DEFAULT_FG),
+            to_color(AnsiColor::Indexed(255), DEFAULT_FG),
             Color::rgb(238, 238, 238)
         );
     }
@@ -752,10 +745,10 @@ mod tests {
     #[test]
     fn row_buffer_capacity_is_reused() {
         let mut term = Terminal::new(80, 24, test_font(8.0));
-        term.render(960, 640, 1.0, 0.0, 0.0);
+        term.render(960, 640, 1.0);
         let capacity: usize = term.row_buffer.iter().map(Vec::capacity).sum();
         assert!(capacity > 0, "行缓冲已分配");
-        term.render(960, 640, 1.0, 0.0, 0.0);
+        term.render(960, 640, 1.0);
         let after: usize = term.row_buffer.iter().map(Vec::capacity).sum();
         assert_eq!(after, capacity, "重复渲染不重新分配行缓冲");
     }
@@ -765,7 +758,7 @@ mod tests {
         let cw = 8.0;
         let mut term = Terminal::new(20, 5, test_font(cw));
         term.advance(b"\x1b[1;32mgreen\x1b[0m plain\r\nworld\x1b[41mRED\x1b[0m");
-        term.render(800, 400, 1.0, 0.0, 0.0);
+        term.render(800, 400, 1.0);
         let image = term.image().expect("渲染出位图");
         assert_eq!((image.width, image.height), (800, 400));
     }

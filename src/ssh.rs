@@ -202,30 +202,20 @@ impl client::Handler for ClientHandler {
 pub struct SshConnection {
     handle: Arc<AsyncMutex<client::Handle<ClientHandler>>>,
     label: String,
-    host_key: String,
     channels: Arc<AtomicUsize>,
 }
 
 impl SshConnection {
-    fn new(handle: client::Handle<ClientHandler>, label: String, host: &str, port: u16) -> Self {
+    fn new(handle: client::Handle<ClientHandler>, label: String) -> Self {
         Self {
             handle: Arc::new(AsyncMutex::new(handle)),
             label: label.clone(),
-            host_key: format!("{host}:{port}"),
             channels: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub fn label(&self) -> &str {
         &self.label
-    }
-
-    pub fn matches_host(&self, host: &str, port: u16) -> bool {
-        self.host_key == format!("{host}:{port}")
-    }
-
-    pub fn active_channels(&self) -> usize {
-        self.channels.load(Ordering::SeqCst)
     }
 
     /// 在同一连接上开一个新的 PTY shell channel。
@@ -544,12 +534,7 @@ pub fn spawn(
         .await
         {
             Ok((session, label)) => {
-                let connection = Arc::new(SshConnection::new(
-                    session,
-                    label,
-                    &options.host,
-                    options.port,
-                ));
+                let connection = Arc::new(SshConnection::new(session, label));
                 on_ready(Arc::clone(&connection));
                 bridge.notify(SshEvent::Connected(connection.label().to_owned()));
                 if let Err(err) = connection
@@ -728,7 +713,7 @@ mod tests {
         });
 
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-        let bridge = crate::app::Bridge::from_events(event_tx);
+        let bridge = crate::app::Bridge::new(event_tx, crate::app::Wake::new(), 1);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let options = ConnectOptions {
             host: "127.0.0.1".to_owned(),
@@ -777,14 +762,7 @@ mod tests {
                 })) => panic!("SSH 错误：{err}"),
                 Ok(Some(SessionEvent {
                     event:
-                        SshEvent::SftpReady { .. }
-                        | SshEvent::SftpListing { .. }
-                        | SshEvent::SftpRoot { .. }
-                        | SshEvent::SftpNotice(_)
-                        | SshEvent::SftpError(_)
-                        | SshEvent::ZmodemRequest { .. }
-                        | SshEvent::ZmodemNotice(_)
-                        | SshEvent::Closed,
+                        SshEvent::ZmodemRequest { .. } | SshEvent::ZmodemNotice(_) | SshEvent::Closed,
                     ..
                 }))
                 | Ok(None)

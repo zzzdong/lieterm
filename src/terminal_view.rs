@@ -3,6 +3,10 @@
 //! 控件本体是一个挂载进来的 [`Component`]：图像节点负责显示，被动 `TextInput`
 //! 负责接键与 IME。尺寸变化、光栅化与光标闪烁都在 `tick` / `command` 里完成，
 //! 宿主只保留标签条与业务编排。
+//!
+//! 键盘与滚轮只在本控件拥有被动捕获面时才会收到（框架把旁路命令投给捕获面的
+//! owner），因此这里就是终端输入的唯一入口：输入框、对话框等其它控件的未消费
+//! 按键不会被误发到远端。
 
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -16,7 +20,9 @@ use weaveui::geom::{Color, Edges, Size};
 use weaveui::markup::{self, CustomWidget};
 use weaveui::widget::{Component, Ctx, MenuItem, MenuItemAction, WidgetHandle};
 
-use crate::app::{Screen, Shared};
+use crate::app::UiEvent as BackendEvent;
+use crate::keys;
+use crate::session::{Screen, Shared};
 use crate::term::Terminal;
 
 const TIMER_BLINK: u64 = 1;
@@ -94,6 +100,37 @@ impl TerminalView {
         }
     }
 
+    /// 把编码好的按键字节写进当前会话的输入通道。
+    fn send_input(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Ok(shared) = self.shared.lock()
+            && let Some(session) = shared.active_session()
+            && let Ok(slot) = session.input.lock()
+            && let Some(sender) = slot.as_ref()
+        {
+            let _ = sender.send(BackendEvent::Input(bytes));
+        }
+    }
+
+    /// 滚轮：正 = 内容上移，按单元格高度换算成回滚行数。
+    fn scroll_by(&self, delta: f64) {
+        let Some(terminal) = self.active_terminal() else {
+            return;
+        };
+        let Ok(mut terminal) = terminal.lock() else {
+            return;
+        };
+        let lines = (-(delta / terminal.cell_height().max(1.0))).round() as i32;
+        if lines == 0 {
+            return;
+        }
+        terminal.scroll(lines);
+        drop(terminal);
+        self.mark_dirty();
+    }
+
     /// 当前终端选区文本；没有选区（或文本为空）返回 `None`。
     fn selection_text(&self) -> Option<String> {
         let terminal = self.active_terminal()?;
@@ -142,7 +179,7 @@ impl Component for TerminalView {
         let in_session = self
             .shared
             .lock()
-            .map(|shared| shared.screen == Screen::Session)
+            .map(|shared| shared.screen() == Screen::Session)
             .unwrap_or(false);
         if in_session {
             if let Some(terminal) = self.active_terminal()
@@ -181,6 +218,22 @@ impl Component for TerminalView {
             menu.open_at(cx, *x, *y);
             return true;
         }
+        if let RawCommand::Key {
+            name,
+            text,
+            ctrl,
+            shift,
+            alt,
+            ..
+        } = command
+        {
+            self.send_input(keys::encode(name, text.as_deref(), *ctrl, *shift, *alt));
+            return true;
+        }
+        if let RawCommand::Wheel { delta_y, .. } = command {
+            self.scroll_by(*delta_y);
+            return true;
+        }
         let RawCommand::Timer { tag, .. } = command else {
             return false;
         };
@@ -190,7 +243,7 @@ impl Component for TerminalView {
         let in_session = self
             .shared
             .lock()
-            .map(|shared| shared.screen == Screen::Session)
+            .map(|shared| shared.screen() == Screen::Session)
             .unwrap_or(false);
         if !in_session {
             return true;
@@ -279,7 +332,7 @@ impl Component for TerminalView {
                 return;
             };
             (
-                shared.screen,
+                shared.screen(),
                 shared.ime,
                 std::mem::take(&mut shared.term_dirty),
             )
@@ -306,7 +359,9 @@ impl Component for TerminalView {
             return;
         };
         let (scale, session_count) = {
-            let shared = self.shared.lock().expect("shared lock");
+            let Ok(shared) = self.shared.lock() else {
+                return;
+            };
             (shared.scale.max(0.01), shared.sessions.len())
         };
         let size = cx
@@ -329,9 +384,8 @@ impl Component for TerminalView {
             .lock()
             .map(|terminal| {
                 let cell = terminal.cell_width().max(1.0);
-                let cols = ((size.width.max(1.0) - 8.0) / cell)
-                    .floor()
-                    .clamp(20.0, 400.0) as usize;
+                // 向下取整：保证最后一列完整落在矩形内。
+                let cols = (size.width.max(1.0) / cell).floor().clamp(20.0, 400.0) as usize;
                 let rows = (size.height / terminal.cell_height())
                     .floor()
                     .clamp(6.0, 200.0) as usize;
@@ -362,13 +416,14 @@ impl Component for TerminalView {
         let trace = std::env::var_os("LIETERM_TRACE").is_some();
         let started = Instant::now();
         if let Ok(mut terminal) = terminal.lock() {
-            terminal.render(px_width, px_height, scale, 0.0, 0.0);
+            terminal.render(px_width, px_height, scale);
             if trace {
                 let (history, image_bytes) = terminal.memory_stats();
                 eprintln!(
-                    "[lieterm] sessions={} history={} image_kb={} image={}x{} received={} screen_lines={} cols={} rows={} render={:.2}ms",
+                    "[lieterm] sessions={} history={} offset={} image_kb={} image={}x{} received={} screen_lines={} cols={} rows={} render={:.2}ms",
                     session_count,
                     history,
+                    terminal.display_offset(),
                     image_bytes / 1024,
                     px_width,
                     px_height,

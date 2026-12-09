@@ -11,8 +11,7 @@
       <Input id="local_name" width="430" on-change="RenameSession"/>
       <Text text="终端" span="2" color="@text-color-secondary"/>
       <Div/>
-      <Select id="shell" width="430" items="__SHELL_ITEMS__"
-              on-change="PickShell"/>
+      <Select id="shell" width="430" on-change="PickShell"/>
       <Text id="local_summary" span="2" margin="0 0 0 86"
             color="@text-color-secondary"/>
     </Grid>
@@ -48,8 +47,7 @@
   </Column>
   <Grid id="folder_grid" width="526" columns="78 1fr" gap="8 6">
     <Row justify="end"><Text text="文件夹" color="@text-color-secondary"/></Row>
-    <Select id="folder" width="430" items="__FOLDER_ITEMS__"
-            on-change="PickFolder"/>
+    <Select id="folder" width="430" on-change="PickFolder"/>
   </Grid>
   <Text id="error" color="#d54949" text-align="center" display="none"/>
   <Divider/>

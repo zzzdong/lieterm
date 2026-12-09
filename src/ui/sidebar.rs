@@ -5,7 +5,8 @@ use weaveui::markup::Built;
 use weaveui::widget::{Ctx, Tree, TreeAction, TreeNode};
 
 use super::{Root, SIDEBAR_XML, TreeIds};
-use crate::app::{SavedSession, UiAction, save_saved_folders, save_saved_sessions};
+use crate::app::UiAction;
+use crate::storage::{self, SavedSession};
 
 /// 侧栏视图 + 会话树。
 pub(super) struct SidebarUi {
@@ -115,15 +116,6 @@ fn session_label(session: &SavedSession) -> String {
 }
 
 impl Root {
-    /// 记录文件夹的展开态：`Toggled` 是唯一的来源（行主体与箭头都由 Tree 统一上报）。
-    fn toggle_expanded_folder(&mut self, name: String) {
-        if self.expanded_folders.contains(&name) {
-            self.expanded_folders.retain(|item| item != &name);
-        } else {
-            self.expanded_folders.push(name);
-        }
-    }
-
     /// 用侧栏输入框里的名字新建文件夹；同名直接忽略。
     pub(super) fn create_folder(&mut self, cx: &mut Ctx<'_>) {
         let name = self.folder_name.trim().to_owned();
@@ -134,8 +126,8 @@ impl Root {
             let Ok(mut shared) = self.shared.lock() else {
                 return;
             };
-            if crate::app::add_folder(&mut shared.folders, &name) {
-                let _ = save_saved_folders(&shared.folders);
+            if storage::add_folder(&mut shared.folders, &name) {
+                let _ = storage::save_saved_folders(&shared.folders);
                 true
             } else {
                 false
@@ -174,13 +166,6 @@ impl Root {
         self.sidebar_ui = Some(SidebarUi { view, sessions });
         self.sftp = Some(super::sftp_panel::SftpUi::build(cx, sftp_tree));
         self.refresh_saved_tree();
-        if let Some(sidebar) = &self.sidebar_ui {
-            for folder in &self.expanded_folders {
-                if let Some(id) = sidebar.sessions.ids.get(&format!("f:{folder}")) {
-                    sidebar.sessions.tree.toggle(cx, id);
-                }
-            }
-        }
         self.refresh_sftp_tree();
         root
     }
@@ -201,19 +186,8 @@ impl Root {
     /// 会话树上报的动作；不是会话树的动作返回 `false`。
     pub(super) fn session_tree_action(&mut self, action: &TreeAction) -> bool {
         match action {
-            TreeAction::Toggled(id) => {
-                // 文件夹开合（行主体与箭头都走这一条）：记住展开态，body 重建后按名字回放。
-                let folder = self.sidebar_ui.as_ref().and_then(|sidebar| {
-                    sidebar
-                        .sessions
-                        .rows
-                        .iter()
-                        .find(|(row, _)| row == id)
-                        .map(|(_, node)| node.clone())
-                });
-                if let Some(SessionNode::Folder(name)) = folder {
-                    self.toggle_expanded_folder(name);
-                }
+            TreeAction::Toggled(_) => {
+                // 展开态的唯一真源在 Tree 内部（`set_nodes` 按 id 保留），宿主不再镜像。
                 true
             }
             TreeAction::Selected { id, clicks } => {
@@ -259,7 +233,7 @@ impl Root {
                     if let Some(session) = shared.saved.iter_mut().find(|item| item.name == name) {
                         session.folder = folder;
                     }
-                    let _ = save_saved_sessions(&shared.saved);
+                    let _ = storage::save_saved_sessions(&shared.saved);
                 }
                 true
             }

@@ -8,7 +8,9 @@ use weaveui::markup::Built;
 use weaveui::widget::{Ctx, OverlayHandle};
 
 use super::{DIALOG_XML, Root, resolve_shell};
-use crate::app::{SHELLS, SavedSession, Screen, Shared, UiAction, save_saved_sessions};
+use crate::app::{SHELLS, UiAction};
+use crate::session::{Screen, Shared};
+use crate::storage::{self, SavedSession};
 
 /// 对话框里“不放进任何文件夹”的选项名。
 pub(super) const ROOT_FOLDER_LABEL: &str = "（根目录）";
@@ -127,14 +129,8 @@ impl DialogForm {
 }
 
 impl Root {
-    /// 把开合写回真源；浮层本身由 `tick` 跟随 `dialog_open` 建 / 关。
-    pub(super) fn set_dialog(&self, open: bool) {
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.dialog_open = open;
-        }
-    }
-
     pub(super) fn open_dialog(&mut self, cx: &mut Ctx<'_>) {
+        self.dialog_open = true;
         if self.dialog.is_some() {
             return;
         }
@@ -143,32 +139,31 @@ impl Root {
                 .mask(Color::rgba(0x80, 0x80, 0x80, 130))
                 .fit_content(),
         );
-        let shell_items = SHELLS
-            .iter()
-            .map(|(name, _)| *name)
-            .collect::<Vec<_>>()
-            .join(",");
         let folders = self
             .shared
             .lock()
             .map(|shared| shared.folders.clone())
             .unwrap_or_default();
-        let folder_items = std::iter::once(ROOT_FOLDER_LABEL.to_owned())
-            .chain(folders.iter().cloned())
-            .collect::<Vec<_>>()
-            .join(",");
-        let xml = DIALOG_XML
-            .replace("__SHELL_ITEMS__", &shell_items)
-            .replace("__FOLDER_ITEMS__", &folder_items);
-        let mut view = weaveui::markup::build_in(cx, handle.root, &xml);
+        let mut view = weaveui::markup::build_in(cx, handle.root, DIALOG_XML);
 
-        if let Some(tabs) = view.control_mut("dialog_tabs") {
-            tabs.choose(cx, Some(self.form.tab));
+        // 选项集在运行期写入：XML 里只留空的 <Select>，避免把文件夹名拼进标记。
+        let shell_names: Vec<&str> = SHELLS.iter().map(|(name, _)| *name).collect();
+        if let Some(select) = view.control_mut("shell") {
+            select.set_items(cx, &shell_names);
+            select.choose(cx, Some(self.form.shell_index()));
         }
+        let mut folder_names = Vec::with_capacity(folders.len() + 1);
+        folder_names.push(ROOT_FOLDER_LABEL);
+        folder_names.extend(folders.iter().map(String::as_str));
         if let Some(select) = view.control_mut("folder") {
             let selected = self.form.folder.min(folders.len());
             self.form.folder = selected;
+            select.set_items(cx, &folder_names);
             select.choose(cx, Some(selected));
+        }
+
+        if let Some(tabs) = view.control_mut("dialog_tabs") {
+            tabs.choose(cx, Some(self.form.tab));
         }
         for (id, value) in [
             ("local_name", &self.form.session_name),
@@ -183,9 +178,6 @@ impl Root {
                 field.set_str(cx, value);
             }
         }
-        if let Some(select) = view.control_mut("shell") {
-            select.choose(cx, Some(self.form.shell_index()));
-        }
         show_dialog_page(cx, &mut view, self.form.tab);
         update_dialog_summary(cx, &mut view, &self.form);
         update_dialog_error(cx, &mut view, &self.shared);
@@ -194,7 +186,7 @@ impl Root {
     }
 
     pub(super) fn close_dialog(&mut self, cx: &mut Ctx<'_>) {
-        self.set_dialog(false);
+        self.dialog_open = false;
         if let Some(dialog) = self.dialog.take() {
             cx.close_overlay(dialog.handle);
         }
@@ -234,7 +226,7 @@ impl Root {
             Some(existing) => *existing = record,
             None => shared.saved.push(record),
         }
-        let _ = save_saved_sessions(&shared.saved);
+        let _ = storage::save_saved_sessions(&shared.saved);
         drop(shared);
         // 谁改状态谁报告失效：直接刷新侧栏会话树，不再走 rev 计数。
         self.refresh_saved_tree();
@@ -249,7 +241,7 @@ impl Root {
         cx: &mut Ctx<'_>,
     ) -> bool {
         match name {
-            "NewConnection" | "NewSession" => self.set_dialog(true),
+            "NewConnection" | "NewSession" => self.open_dialog(cx),
             "SwitchDialogTab" => {
                 let Some(index) = index else { return true };
                 self.form.tab = index;
@@ -338,8 +330,8 @@ fn update_dialog_error(cx: &mut Ctx<'_>, view: &mut Built, shared: &Arc<Mutex<Sh
         .lock()
         .map(|shared| {
             (
-                shared.screen == Screen::Failed && !shared.label.is_empty(),
-                shared.label.clone(),
+                shared.screen() == Screen::Failed && !shared.status_label().is_empty(),
+                shared.status_label().to_owned(),
             )
         })
         .unwrap_or((false, String::new()));

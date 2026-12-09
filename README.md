@@ -84,6 +84,9 @@ cargo run --release
 - `src/zmodem.rs`：扫描终端输出里的 ZMODEM 起始帧，驱动 `zmodem2` 状态机完成 `rz` / `sz` 收发。
 - `src/app.rs`：事件泵与窗口状态；只把视口 / 缩放 / 终端数据写进 `Shared` 并标记脏，
   不再自己算终端矩形、不再铺整窗底图。
+- `src/session.rs`：`Session` / `Shared` 等运行时状态；`Shared::sessions` 是会话状态的
+  唯一真源，"活动会话的屏幕阶段 / 标题 / 输入通道"全部由 `active_session()` 派生。
+- `src/storage.rs`：侧栏保存记录与文件夹的 TSV 编解码与读写（`~/.lieterm/*.tsv`）。
 - `src/ui.rs`：唯一的自定义 `Component`（`Root`）。终端是布局内的一个画面：
   `NodeData::Image`（`ImageFit::Fill`）显示光栅化结果，绝对定位的 passive `TextInput`
   覆盖其上只借焦点与键盘；尺寸、DPI、滚动条位置全部由 DOM/layout 决定。
@@ -148,9 +151,9 @@ cargo run --release
 - ZMODEM 单文件上限 4GB，未接入断点续传 / 崩溃恢复。
 - `known_hosts` 只核对明文 hostname；`|1|` hashed hostname 条目按"未知"处理，不会误报不匹配（也不会被复用）。
 - 终端鼠标支持拖选与右键复制；OSC52 剪贴板透传、鼠标上报（SGR）尚未实现。
-- 宽字符按**列位置**绘制：宽字符连续段从 `col × cell_width` 起排，段内用
-  `letter-spacing` 把每个 CJK 补到正好两格；窄字符段同样按列定位。parley 只负责字形与
-  segment 内排版，不再决定跨段位置。像素级核对：20 个 CJK 后的 `X` 与 40 个 ASCII 后的
+- 宽字符按**列位置**绘制：每个宽字符单独成段，起点为 `col × cell_width`；窄字符按
+  "列连续 + 同色同属性"成段，段起点同样是 `col × cell_width`。parley 只负责字形与段内
+  排版，跨段位置全部由列号决定。像素级核对：20 个 CJK 后的 `X` 与 40 个 ASCII 后的
   `X` 落在同一列。
 - 光标闪烁由终端 Component 的 `wake_in` 定时器驱动（0.53 s）。
 - 性能参考（release，960×640）：ASCII 满屏约 8 ms/帧，全中文满屏（32 行 × 60 字）约 21 ms/帧

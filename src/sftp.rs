@@ -2,18 +2,64 @@
 //!
 //! 复用 `ssh::connect_authenticated` 的 known_hosts 与认证顺序，但不占用终端的
 //! SSH 会话：在单独连接上开 `sftp` subsystem，然后把请求串行化处理。
+//!
+//! 事件走独立通道（[`SftpEvent`]），不借用终端会话 id：SFTP 从来没有"会话"，
+//! 它只是侧栏面板的一次连接。
 
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use anyhow::{Context as _, Result};
 use russh::Disconnect;
 use russh_sftp::client::SftpSession;
 
 use crate::{
-    app::{Bridge, SftpEntry, SshEvent},
+    app::Wake,
+    session::SftpEntry,
     ssh::{self, AuthOptions},
 };
 use std::path::{Path, PathBuf};
+
+/// SFTP 任务 → UI 线程的事件。
+#[derive(Clone, Debug)]
+pub enum SftpEvent {
+    /// 连接成功并拿到首屏目录（旧的目录缓存作废）。
+    Ready {
+        path: String,
+        entries: Vec<SftpEntry>,
+    },
+    /// 懒加载某个目录完成（展开时用）。
+    Listing {
+        path: String,
+        entries: Vec<SftpEntry>,
+    },
+    /// 树根切换（「上一层」），旧的目录缓存作废。
+    Root {
+        path: String,
+        entries: Vec<SftpEntry>,
+    },
+    /// 操作提示（不改变树结构）。
+    Notice(String),
+    Error(String),
+}
+
+/// UI 线程手里的 SFTP 事件入口：投递事件并唤醒一次重绘。
+#[derive(Clone)]
+pub struct Bridge {
+    events: UnboundedSender<SftpEvent>,
+    wake: Wake,
+}
+
+impl Bridge {
+    #[must_use]
+    pub fn new(events: UnboundedSender<SftpEvent>, wake: Wake) -> Self {
+        Self { events, wake }
+    }
+
+    fn notify(&self, event: SftpEvent) {
+        let _ = self.events.send(event);
+        self.wake.request();
+    }
+}
 
 /// UI → SFTP 任务。串行处理，避免并发改写同一远端目录。
 #[derive(Debug)]
@@ -56,7 +102,7 @@ pub fn spawn(
 ) {
     handle.spawn(async move {
         if let Err(err) = run(options, actions, &bridge).await {
-            bridge.notify(SshEvent::SftpError(format!("{err:#}")));
+            bridge.notify(SftpEvent::Error(format!("{err:#}")));
         }
     });
 }
@@ -83,35 +129,31 @@ async fn run(
         .canonicalize(".")
         .await
         .unwrap_or_else(|_| ".".to_owned());
-    bridge.notify(SshEvent::SftpReady {
+    bridge.notify(SftpEvent::Ready {
         path: cwd.clone(),
         entries: list(&sftp, &cwd).await?,
     });
-    bridge.notify(SshEvent::SftpNotice(format!("SFTP 已连接：{label}")));
+    bridge.notify(SftpEvent::Notice(format!("SFTP 已连接：{label}")));
 
     while let Some(action) = actions.recv().await {
         match action {
             SftpAction::Open(path) => match list(&sftp, &path).await {
-                Ok(entries) => bridge.notify(SshEvent::SftpRoot { path, entries }),
-                Err(err) => {
-                    bridge.notify(SshEvent::SftpError(format!("列目录 {path} 失败：{err}")))
-                }
+                Ok(entries) => bridge.notify(SftpEvent::Root { path, entries }),
+                Err(err) => bridge.notify(SftpEvent::Error(format!("列目录 {path} 失败：{err}"))),
             },
             SftpAction::List(path) => match list(&sftp, &path).await {
-                Ok(entries) => bridge.notify(SshEvent::SftpListing { path, entries }),
-                Err(err) => {
-                    bridge.notify(SshEvent::SftpError(format!("列目录 {path} 失败：{err}")))
-                }
+                Ok(entries) => bridge.notify(SftpEvent::Listing { path, entries }),
+                Err(err) => bridge.notify(SftpEvent::Error(format!("列目录 {path} 失败：{err}"))),
             },
             SftpAction::Download { remote, local } => match sftp.read(&remote).await {
                 Ok(bytes) => {
                     if let Err(err) = tokio::fs::write(&local, &bytes).await {
-                        bridge.notify(SshEvent::SftpError(format!(
+                        bridge.notify(SftpEvent::Error(format!(
                             "写入本地文件 {local} 失败：{err}"
                         )));
                         continue;
                     }
-                    bridge.notify(SshEvent::SftpNotice(format!(
+                    bridge.notify(SftpEvent::Notice(format!(
                         "已下载 {} → {}（{} 字节）",
                         remote,
                         local,
@@ -119,44 +161,42 @@ async fn run(
                     )));
                 }
                 Err(err) => {
-                    bridge.notify(SshEvent::SftpError(format!("下载 {remote} 失败：{err}")));
+                    bridge.notify(SftpEvent::Error(format!("下载 {remote} 失败：{err}")));
                 }
             },
             SftpAction::DownloadDir { remote, local } => {
                 match download_dir(&sftp, &remote, Path::new(&local)).await {
-                    Ok((files, bytes)) => bridge.notify(SshEvent::SftpNotice(format!(
+                    Ok((files, bytes)) => bridge.notify(SftpEvent::Notice(format!(
                         "已下载目录 {remote} → {local}（{files} 个文件，{bytes} 字节）"
                     ))),
                     Err(err) => {
-                        bridge.notify(SshEvent::SftpError(format!(
-                            "下载目录 {remote} 失败：{err}"
-                        )));
+                        bridge.notify(SftpEvent::Error(format!("下载目录 {remote} 失败：{err}")));
                     }
                 }
             }
             SftpAction::Upload { local, remote } => match tokio::fs::read(&local).await {
                 Ok(bytes) => {
                     if let Err(err) = sftp.write(&remote, &bytes).await {
-                        bridge.notify(SshEvent::SftpError(format!("上传 {remote} 失败：{err}")));
+                        bridge.notify(SftpEvent::Error(format!("上传 {remote} 失败：{err}")));
                         continue;
                     }
                     let parent = parent_path(&remote);
                     let notice = format!("已上传 {} → {}（{} 字节）", local, remote, bytes.len());
                     match list(&sftp, &parent).await {
                         Ok(entries) => {
-                            bridge.notify(SshEvent::SftpNotice(notice));
-                            bridge.notify(SshEvent::SftpListing {
+                            bridge.notify(SftpEvent::Notice(notice));
+                            bridge.notify(SftpEvent::Listing {
                                 path: parent,
                                 entries,
                             });
                         }
                         Err(err) => {
-                            bridge.notify(SshEvent::SftpError(format!("刷新目录失败：{err}")));
+                            bridge.notify(SftpEvent::Error(format!("刷新目录失败：{err}")));
                         }
                     }
                 }
                 Err(err) => {
-                    bridge.notify(SshEvent::SftpError(format!(
+                    bridge.notify(SftpEvent::Error(format!(
                         "读取本地文件 {local} 失败：{err}"
                     )));
                 }
@@ -170,26 +210,26 @@ async fn run(
                         );
                         match list(&sftp, &parent).await {
                             Ok(entries) => {
-                                bridge.notify(SshEvent::SftpNotice(notice));
-                                bridge.notify(SshEvent::SftpListing {
+                                bridge.notify(SftpEvent::Notice(notice));
+                                bridge.notify(SftpEvent::Listing {
                                     path: parent,
                                     entries,
                                 });
                             }
                             Err(err) => {
-                                bridge.notify(SshEvent::SftpError(format!("刷新目录失败：{err}")));
+                                bridge.notify(SftpEvent::Error(format!("刷新目录失败：{err}")));
                             }
                         }
                     }
                     Err(err) => {
-                        bridge.notify(SshEvent::SftpError(format!("上传目录 {local} 失败：{err}")));
+                        bridge.notify(SftpEvent::Error(format!("上传目录 {local} 失败：{err}")));
                     }
                 }
             }
             SftpAction::Rename { old_path, new_path } => {
                 match sftp.rename(&old_path, &new_path).await {
                     Ok(()) => {
-                        bridge.notify(SshEvent::SftpNotice(format!(
+                        bridge.notify(SftpEvent::Notice(format!(
                             "已重命名 {} → {}",
                             old_path, new_path
                         )));
@@ -204,18 +244,18 @@ async fn run(
                         for parent in unique_parents {
                             match list(&sftp, &parent).await {
                                 Ok(entries) => {
-                                    bridge.notify(SshEvent::SftpListing {
+                                    bridge.notify(SftpEvent::Listing {
                                         path: parent,
                                         entries,
                                     });
                                 }
-                                Err(err) => bridge.notify(SshEvent::SftpError(format!(
+                                Err(err) => bridge.notify(SftpEvent::Error(format!(
                                     "刷新目录 {parent} 失败：{err}"
                                 ))),
                             }
                         }
                     }
-                    Err(err) => bridge.notify(SshEvent::SftpError(format!(
+                    Err(err) => bridge.notify(SftpEvent::Error(format!(
                         "重命名 {old_path} → {new_path} 失败：{err}"
                     ))),
                 }

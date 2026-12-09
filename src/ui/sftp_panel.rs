@@ -4,7 +4,8 @@ use weaveui::dom::{Element, Icon, Length, WidgetId};
 use weaveui::widget::{Ctx, Tree, TreeAction, TreeNode};
 
 use super::{Root, TreeIds};
-use crate::app::{SftpState, UiAction};
+use crate::app::UiAction;
+use crate::session::SftpState;
 use crate::sftp;
 
 /// SFTP 面板：远端树（展开态由 Tree 自己持有，懒加载靠 `Toggled` 驱动）。
@@ -91,7 +92,7 @@ impl SftpUi {
 
 impl Root {
     /// 工具栏 / 菜单里的「SFTP」：开合侧栏面板并发起连接 / 关闭。
-    pub(super) fn toggle_sftp(&mut self) {
+    pub(super) fn toggle_sftp(&mut self, cx: &mut Ctx<'_>) {
         let open = self
             .shared
             .lock()
@@ -101,21 +102,23 @@ impl Root {
             shared.sftp.open = !open;
             if open {
                 shared.sftp.notice.clear();
-                if shared.sidebar_tab == 1 {
-                    shared.sidebar_tab = 0;
-                }
             } else {
                 shared.sftp.notice = "正在连接 SFTP…".to_owned();
-                shared.sidebar_open = true;
-                shared.sidebar_tab = 1;
             }
         }
         if open {
+            if self.sidebar_tab == 1 {
+                self.sidebar_tab = 0;
+            }
             let _ = self.actions.send(UiAction::SftpClose);
         } else {
+            self.sidebar_open = true;
+            self.sidebar_tab = 1;
             let options = self.form.auth_options();
             let _ = self.actions.send(UiAction::SftpOpen { options });
         }
+        self.refresh_sidebar(cx);
+        self.sync_sftp_notice(cx);
     }
 
     fn sftp_path(&self) -> String {
@@ -125,12 +128,13 @@ impl Root {
             .unwrap_or_default()
     }
 
-    fn set_sftp_notice(&mut self, message: impl Into<String>) {
+    fn set_sftp_notice(&mut self, cx: &mut Ctx<'_>, message: impl Into<String>) {
         if let Ok(mut shared) = self.shared.lock() {
             shared.sftp.notice = message.into();
         }
         // 谁改状态谁报告失效：提示与树一起刷新，不再走 rev 计数。
         self.refresh_sftp_tree();
+        self.sync_sftp_notice(cx);
     }
 
     /// 把远端目录缓存推给 SFTP 树；未加载的目录显示成可展开的懒分支。
@@ -175,9 +179,7 @@ impl Root {
         let Some((path, is_dir)) = self.sftp.as_ref().and_then(|sftp| sftp.row(id)) else {
             return;
         };
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.sftp.selected = Some((path, is_dir));
-        }
+        self.sftp_selected = Some((path, is_dir));
     }
 
     fn sftp_up(&mut self) {
@@ -192,10 +194,10 @@ impl Root {
     }
 
     /// 原生选择框选本地文件 / 文件夹，上传到当前远端目录。
-    fn sftp_pick_upload(&mut self, folder: bool) {
+    fn sftp_pick_upload(&mut self, cx: &mut Ctx<'_>, folder: bool) {
         let root = self.sftp_path();
         if root.is_empty() {
-            self.set_sftp_notice("SFTP 尚未连接");
+            self.set_sftp_notice(cx, "SFTP 尚未连接");
             return;
         }
         if folder {
@@ -242,14 +244,9 @@ impl Root {
     }
 
     /// 下载选中项：文件走保存框，目录走文件夹选择框（递归下载）。
-    fn sftp_download(&mut self) {
-        let Some((remote, is_dir)) = self
-            .shared
-            .lock()
-            .ok()
-            .and_then(|shared| shared.sftp.selected.clone())
-        else {
-            self.set_sftp_notice("先在 SFTP 树里选中要下载的项");
+    fn sftp_download(&mut self, cx: &mut Ctx<'_>) {
+        let Some((remote, is_dir)) = self.sftp_selected.clone() else {
+            self.set_sftp_notice(cx, "先在 SFTP 树里选中要下载的项");
             return;
         };
         let name = remote
@@ -346,12 +343,12 @@ impl Root {
     }
 
     /// SFTP 相关 XML 动作；不是 SFTP 的动作返回 `false`。
-    pub(super) fn sftp_action(&mut self, name: &str) -> bool {
+    pub(super) fn sftp_action(&mut self, name: &str, cx: &mut Ctx<'_>) -> bool {
         match name {
             "SftpUp" => self.sftp_up(),
-            "SftpUploadFile" => self.sftp_pick_upload(false),
-            "SftpUploadDir" => self.sftp_pick_upload(true),
-            "SftpDownload" => self.sftp_download(),
+            "SftpUploadFile" => self.sftp_pick_upload(cx, false),
+            "SftpUploadDir" => self.sftp_pick_upload(cx, true),
+            "SftpDownload" => self.sftp_download(cx),
             _ => return false,
         }
         true

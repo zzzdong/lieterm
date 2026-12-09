@@ -8,6 +8,9 @@ use weaveui::runtime::{NoHost, Runtime};
 use weaveui::widget::UiTheme;
 
 use super::*;
+use crate::session::{Screen, Session, SftpEntry, SftpState, Shared};
+use crate::storage::{self, SavedSession};
+use crate::ui::UiConfig;
 
 fn test_terminal() -> Arc<Mutex<Terminal>> {
     Arc::new(Mutex::new(Terminal::new(
@@ -36,7 +39,6 @@ fn saved_session(name: &str, folder: &str, kind: u8, host: &str) -> SavedSession
 }
 
 fn seed_session(shared: &mut Shared, screen: Screen, title: &str) {
-    let input: InputSlot = Arc::new(Mutex::new(None));
     shared.sessions.push(Session {
         id: 1,
         title: title.to_owned(),
@@ -44,41 +46,32 @@ fn seed_session(shared: &mut Shared, screen: Screen, title: &str) {
             shell: "pwsh".to_owned(),
         },
         terminal: test_terminal(),
-        input: Arc::clone(&input),
+        input: Arc::new(Mutex::new(None)),
         screen,
-        dirty: true,
+        connection: None,
     });
     shared.active = Some(1);
     shared.next_session_id = 2;
-    shared.screen = screen;
-    shared.label = title.to_owned();
-    shared.input = input;
 }
 
-fn runtime_with(screen: Screen, status: &str, dialog: bool) -> (Runtime, WidgetId) {
+fn runtime_with(screen: Screen, label: &str, dialog: bool) -> (Runtime, WidgetId) {
     let mut shared = Shared {
-        screen,
         width: 320.0,
         height: 240.0,
-        status: status.to_owned(),
-        dialog_open: dialog,
         ..Shared::default()
     };
     if screen != Screen::Idle {
-        seed_session(&mut shared, screen, status);
+        seed_session(&mut shared, screen, label);
     }
     let shared = Arc::new(Mutex::new(shared));
-    if let Ok(mut shared) = shared.lock()
-        && shared.screen == Screen::Session
-        && shared.active.is_none()
-    {
-        let (screen, title) = (shared.screen, shared.label.clone());
-        seed_session(&mut shared, screen, &title);
-    }
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(320, 240);
     runtime.ui_mut().set_theme(UiTheme::light());
-    let id = runtime.mount(Root::new(shared, actions)).id;
+    let config = UiConfig {
+        dialog_open: dialog,
+        ..UiConfig::default()
+    };
+    let id = runtime.mount(Root::with_config(shared, actions, config)).id;
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -251,9 +244,9 @@ fn session_view_has_a_passive_capture_and_status_bar() {
 
 #[test]
 fn idle_view_prompts_for_a_new_connection() {
-    let (runtime, _) = runtime_with(Screen::Idle, "", false);
+    let (mut runtime, _) = runtime_with(Screen::Idle, "", false);
     let root = runtime.store().root();
-    assert!(!has_passive(runtime.store(), root), "没有会话时没有捕获面");
+    assert!(!runtime.focus_passive(), "没有会话时没有捕获面");
     assert!(
         has_text(runtime.store(), root, "文件 > 新建连接"),
         "空页提示入口"
@@ -405,11 +398,8 @@ fn toolbar_icons_are_centered_in_their_buttons() {
 #[test]
 fn terminal_tab_bar_shows_every_session() {
     let mut shared = Shared {
-        screen: Screen::Session,
         width: 640.0,
         height: 400.0,
-        status: "first | 80×24".to_owned(),
-        dialog_open: false,
         ..Shared::default()
     };
     seed_session(&mut shared, Screen::Session, "first");
@@ -423,13 +413,20 @@ fn terminal_tab_bar_shows_every_session() {
         terminal: test_terminal(),
         input: Arc::new(Mutex::new(None)),
         screen: Screen::Session,
-        dirty: true,
+        connection: None,
     });
     let shared = Arc::new(Mutex::new(shared));
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(shared, actions));
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -464,24 +461,28 @@ fn sftp_sidebar_shows_a_remote_tree_with_icon_toolbar() {
         ],
     );
     let shared = Arc::new(Mutex::new(Shared {
-        screen: Screen::Session,
         width: 320.0,
         height: 240.0,
-        sidebar_tab: 1,
-        dialog_open: false,
         sftp: SftpState {
             open: true,
             path: "/home".to_owned(),
             listings,
             notice: "就绪".to_owned(),
-            ..SftpState::default()
         },
         ..Shared::default()
     }));
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(320, 240);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(shared, actions));
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            sidebar_tab: 1,
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -530,24 +531,30 @@ fn sftp_tree_expands_and_lazily_lists_directories() {
         ],
     );
     let shared = Arc::new(Mutex::new(Shared {
-        screen: Screen::Session,
         width: 640.0,
         height: 400.0,
-        sidebar_tab: 1,
-        dialog_open: false,
         sftp: SftpState {
             open: true,
             path: "/home".to_owned(),
             listings,
             notice: "就绪".to_owned(),
-            ..SftpState::default()
         },
         ..Shared::default()
     }));
     let (actions, rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(Arc::clone(&shared), actions));
+    let id = runtime
+        .mount(Root::with_config(
+            Arc::clone(&shared),
+            actions,
+            UiConfig {
+                sidebar_tab: 1,
+                dialog_open: false,
+                ..UiConfig::default()
+            },
+        ))
+        .id;
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -578,7 +585,11 @@ fn sftp_tree_expands_and_lazily_lists_directories() {
     click_row(&mut runtime, &mut host, "/home");
     // 行主体单击既展开也选中：目录可被下载按钮取用。
     assert_eq!(
-        shared.lock().expect("共享状态").sftp.selected.clone(),
+        runtime
+            .component_mut::<Root>(id)
+            .expect("界面存在")
+            .sftp_selected
+            .clone(),
         Some(("/home".to_owned(), true)),
         "点目录行应同时选中它"
     );
@@ -604,12 +615,8 @@ fn sftp_tree_expands_and_lazily_lists_directories() {
 #[test]
 fn switching_sidebar_tab_keeps_the_terminal_mounted() {
     let shared = Arc::new(Mutex::new(Shared {
-        screen: Screen::Session,
         width: 640.0,
         height: 400.0,
-        sidebar_open: true,
-        status: "term | 80×24".to_owned(),
-        dialog_open: false,
         ..Shared::default()
     }));
     if let Ok(mut shared) = shared.lock() {
@@ -618,7 +625,14 @@ fn switching_sidebar_tab_keeps_the_terminal_mounted() {
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(Arc::clone(&shared), actions));
+    runtime.mount(Root::with_config(
+        Arc::clone(&shared),
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -706,9 +720,12 @@ fn switching_sidebar_tab_keeps_the_terminal_mounted() {
 #[test]
 fn add_folder_rejects_blank_and_duplicate_names() {
     let mut folders = vec!["服务器".to_owned()];
-    assert!(!add_folder(&mut folders, "  "), "空名不建");
-    assert!(!add_folder(&mut folders, "服务器"), "同名不重复");
-    assert!(add_folder(&mut folders, " 本地 "), "名字两端空白会被裁掉");
+    assert!(!storage::add_folder(&mut folders, "  "), "空名不建");
+    assert!(!storage::add_folder(&mut folders, "服务器"), "同名不重复");
+    assert!(
+        storage::add_folder(&mut folders, " 本地 "),
+        "名字两端空白会被裁掉"
+    );
     assert_eq!(folders, vec!["服务器".to_owned(), "本地".to_owned()]);
 }
 
@@ -716,17 +733,13 @@ fn add_folder_rejects_blank_and_duplicate_names() {
 #[test]
 fn saved_sessions_render_as_a_tree_under_their_folder() {
     let shared = Arc::new(Mutex::new(Shared {
-        screen: Screen::Session,
         width: 640.0,
         height: 400.0,
-        sidebar_open: true,
-        dialog_open: false,
         folders: vec!["服务器".to_owned()],
         saved: vec![
             saved_session("prod", "服务器", 1, "example.com"),
             saved_session("pwsh", "", 0, "pwsh"),
         ],
-        status: "term | 80×24".to_owned(),
         ..Shared::default()
     }));
     if let Ok(mut shared) = shared.lock() {
@@ -735,7 +748,14 @@ fn saved_sessions_render_as_a_tree_under_their_folder() {
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(shared, actions));
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -777,13 +797,9 @@ fn saved_sessions_render_as_a_tree_under_their_folder() {
 #[test]
 fn double_clicking_a_saved_session_opens_it() {
     let shared = Arc::new(Mutex::new(Shared {
-        screen: Screen::Session,
         width: 640.0,
         height: 400.0,
-        sidebar_open: true,
-        dialog_open: false,
         saved: vec![saved_session("pwsh", "", 0, "pwsh")],
-        status: "term | 80×24".to_owned(),
         ..Shared::default()
     }));
     if let Ok(mut shared) = shared.lock() {
@@ -792,7 +808,14 @@ fn double_clicking_a_saved_session_opens_it() {
     let (actions, rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(shared, actions));
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -842,24 +865,28 @@ fn clicking_a_sftp_dir_arrow_expands_it_once() {
         }],
     );
     let shared = Arc::new(Mutex::new(Shared {
-        screen: Screen::Session,
         width: 320.0,
         height: 240.0,
-        sidebar_tab: 1,
-        dialog_open: false,
         sftp: SftpState {
             open: true,
             path: "/home".to_owned(),
             listings,
             notice: "就绪".to_owned(),
-            ..SftpState::default()
         },
         ..Shared::default()
     }));
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(320, 240);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(shared, actions));
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            sidebar_tab: 1,
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -921,11 +948,8 @@ fn dialog_offers_a_folder_selector() {
 #[test]
 fn dragging_over_the_terminal_selects_text() {
     let shared = Arc::new(Mutex::new(Shared {
-        screen: Screen::Session,
         width: 640.0,
         height: 400.0,
-        status: "term | 80×24".to_owned(),
-        dialog_open: false,
         ..Shared::default()
     }));
     if let Ok(mut shared) = shared.lock() {
@@ -939,7 +963,14 @@ fn dragging_over_the_terminal_selects_text() {
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(Arc::clone(&shared), actions));
+    runtime.mount(Root::with_config(
+        Arc::clone(&shared),
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -1041,11 +1072,8 @@ fn right_click_menu_disables_copy_without_a_selection() {
 /// 会话页运行时：终端里有 `bytes` 输出，已跑两帧完成布局。
 fn session_runtime(bytes: &[u8]) -> (Arc<Mutex<Shared>>, Runtime, NoHost) {
     let shared = Arc::new(Mutex::new(Shared {
-        screen: Screen::Session,
         width: 640.0,
         height: 400.0,
-        status: "term | 80×24".to_owned(),
-        dialog_open: false,
         ..Shared::default()
     }));
     if let Ok(mut shared) = shared.lock() {
@@ -1056,7 +1084,14 @@ fn session_runtime(bytes: &[u8]) -> (Arc<Mutex<Shared>>, Runtime, NoHost) {
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(Arc::clone(&shared), actions));
+    runtime.mount(Root::with_config(
+        Arc::clone(&shared),
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -1127,11 +1162,8 @@ fn terminal_probe_png() {
         return;
     }
     let shared = Arc::new(Mutex::new(Shared {
-        screen: Screen::Session,
         width: 640.0,
         height: 400.0,
-        status: "probe | 80×24".to_owned(),
-        dialog_open: false,
         folders: vec!["服务器".to_owned()],
         saved: vec![
             saved_session("prod", "服务器", 1, "example.com"),
@@ -1142,9 +1174,8 @@ fn terminal_probe_png() {
     }));
     {
         let mut shared = shared.lock().expect("共享状态");
-        if shared.screen == Screen::Session && shared.active.is_none() {
-            let (screen, title) = (shared.screen, shared.label.clone());
-            seed_session(&mut shared, screen, &title);
+        if shared.active.is_none() {
+            seed_session(&mut shared, Screen::Session, "probe");
         }
         // 探针里放一点真实输出 + 一段选区，用来核对光标与高亮对齐。
         if let Some(session) = shared.sessions.first() {
@@ -1159,7 +1190,14 @@ fn terminal_probe_png() {
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(shared, actions));
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
@@ -1181,7 +1219,6 @@ fn dialog_probe_png() {
     let shared = Arc::new(Mutex::new(Shared {
         width: 640.0,
         height: 400.0,
-        dialog_open: true,
         ..Shared::default()
     }));
     let (actions, _rx) = std_mpsc::channel();
@@ -1208,13 +1245,19 @@ fn dialog_probe_png() {
     let shared = Arc::new(Mutex::new(Shared {
         width: 480.0,
         height: 320.0,
-        dialog_open: false,
         ..Shared::default()
     }));
     let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(640, 400);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(shared, actions));
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
     runtime.run_frame(&mut host, 0.016);
     let out = dir.join("menu_bar_probe.png");
     std::fs::write(&out, runtime.frame().to_png()).expect("写 PNG");
@@ -1222,38 +1265,85 @@ fn dialog_probe_png() {
 }
 
 #[test]
-fn wheel_uses_the_vertical_axis_of_the_weaveui_command() {
+fn wheel_scrolls_the_active_terminal() {
     let mut shared = Shared {
-        screen: Screen::Session,
         width: 320.0,
         height: 240.0,
-        dialog_open: false,
         ..Shared::default()
     };
     seed_session(&mut shared, Screen::Session, "term");
-    let (actions, rx) = std_mpsc::channel();
+    let terminal = Arc::clone(&shared.sessions[0].terminal);
+    {
+        let mut terminal = terminal.lock().expect("terminal");
+        let mut bytes = Vec::new();
+        for index in 0..200 {
+            bytes.extend_from_slice(format!("line {index}\r\n").as_bytes());
+        }
+        terminal.advance(&bytes);
+    }
+    let (actions, _rx) = std_mpsc::channel();
     let mut runtime = Runtime::new(320, 240);
     runtime.ui_mut().set_theme(UiTheme::light());
-    runtime.mount(Root::new(Arc::new(Mutex::new(shared)), actions));
+    runtime.mount(Root::with_config(
+        Arc::new(Mutex::new(shared)),
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
     let mut host = NoHost::default();
     runtime.run_frame(&mut host, 0.016);
     runtime.run_frame(&mut host, 0.016);
-    assert!(
-        has_passive(runtime.store(), runtime.store().root()),
-        "终端画面应有被动捕获节点"
-    );
     assert!(runtime.focus_passive(), "终端会话应提供被动捕获面");
+    assert_eq!(terminal.lock().expect("terminal").display_offset(), 0);
 
+    // 纵向 -24（正 = 内容上移）按 19px 行高换算成向上翻一行。
     runtime.wheel(9.0, -24.0);
     runtime.run_frame(&mut host, 0.016);
-    match rx.try_recv() {
-        Ok(UiAction::Scroll { session, delta }) => {
-            assert_eq!(session, 1);
-            assert_eq!(delta, -24.0, "终端滚动只取 weaveui 滚轮命令的纵轴");
+    assert_eq!(
+        terminal.lock().expect("terminal").display_offset(),
+        1,
+        "滚轮只取纵轴，并按单元格高度换算成回滚行数"
+    );
+}
+
+#[test]
+fn keys_on_the_capture_are_encoded_and_sent_to_the_session() {
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut shared = Shared {
+        width: 320.0,
+        height: 240.0,
+        ..Shared::default()
+    };
+    seed_session(&mut shared, Screen::Session, "term");
+    *shared.sessions[0].input.lock().expect("input slot") = Some(input_tx);
+    let (actions, _rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(320, 240);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::with_config(
+        Arc::new(Mutex::new(shared)),
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+    assert!(runtime.focus_passive(), "终端会话应提供被动捕获面");
+
+    runtime.key("ArrowUp", None, false, false);
+    runtime.run_frame(&mut host, 0.016);
+    // 布局后回调会先发一次 Resize，按键应排在其后。
+    let mut input = None;
+    while let Ok(event) = input_rx.try_recv() {
+        if let crate::app::UiEvent::Input(bytes) = event {
+            input = Some(bytes);
         }
-        Ok(_) => panic!("滚轮不应产生其它动作"),
-        Err(_) => panic!("滚轮命令应送到当前会话"),
     }
+    assert_eq!(input.expect("按键应写进会话输入通道"), b"\x1b[A".to_vec());
 }
 
 #[test]
