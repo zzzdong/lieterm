@@ -6,14 +6,14 @@ edition = "2024"
 [dependencies]
 weaveui = { path = "../weaveui", features = ["markup"] }
 alacritty_terminal = "0.26.0"
-russh = "0.65.2"
+russh = "0.66.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs"] }
 anyhow = "1"
-russh-sftp = "3.0.1"
+russh-sftp = "4.0.0"
 # SSH 终端上的 rz / sz：调用方驱动的 ZMODEM 状态机。
 zmodem2 = "0.7"
 # 上传 / 下载用系统原生文件选择框。
-rfd = "0.15"
+rfd = "0.18"
 
 # 本地 shell 试验模式（LIETERM_LOCAL）：Windows 用 ConPTY，Unix 用 pty。
 [target.'cfg(windows)'.dependencies]
