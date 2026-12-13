@@ -162,6 +162,10 @@ pub struct Root {
     mailbox: Option<Mailbox>,
     /// 上一次写进状态栏的文本：只在变化时改 DOM。
     last_status: String,
+    /// tick 脏检查缓存：避免每帧重复写按钮 active/enabled。
+    last_sidebar_open: bool,
+    last_sftp_open: bool,
+    last_connected: bool,
 }
 
 impl Root {
@@ -200,6 +204,9 @@ impl Root {
             sftp: None,
             mailbox: None,
             last_status: String::new(),
+            last_sidebar_open: !config.sidebar_open, // 强制首帧写入
+            last_sftp_open: false,
+            last_connected: false,
         }
     }
 
@@ -272,6 +279,9 @@ impl Root {
             tabs.choose(cx, Some(self.sidebar_tab));
         }
         show_sidebar_page(cx, &mut sidebar.view, self.sidebar_tab);
+        if self.sidebar_tab == 1 {
+            self.maybe_build_sftp(cx);
+        }
     }
 
     fn refresh_terminal(&mut self, cx: &mut Ctx<'_>) {
@@ -656,17 +666,26 @@ impl Component for Root {
         };
         self.sync_status(cx);
         if let Some(shell) = &mut self.shell_view {
-            if let Some(button) = shell.control_mut("sidebar") {
-                button.set_active(cx, self.sidebar_open);
+            if self.sidebar_open != self.last_sidebar_open {
+                if let Some(button) = shell.control_mut("sidebar") {
+                    button.set_active(cx, self.sidebar_open);
+                }
+                self.last_sidebar_open = self.sidebar_open;
             }
-            if let Some(button) = shell.control_mut("sftp") {
-                button.set_active(cx, sftp_open);
+            if sftp_open != self.last_sftp_open {
+                if let Some(button) = shell.control_mut("sftp") {
+                    button.set_active(cx, sftp_open);
+                }
+                self.last_sftp_open = sftp_open;
             }
-            if let Some(button) = shell.control_mut("disconnect") {
-                button.set_enabled(cx, connected);
-            }
-            if let Some(button) = shell.control_mut("clear") {
-                button.set_enabled(cx, connected);
+            if connected != self.last_connected {
+                if let Some(button) = shell.control_mut("disconnect") {
+                    button.set_enabled(cx, connected);
+                }
+                if let Some(button) = shell.control_mut("clear") {
+                    button.set_enabled(cx, connected);
+                }
+                self.last_connected = connected;
             }
         }
     }

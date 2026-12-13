@@ -159,15 +159,36 @@ impl Root {
         }
         show_sidebar_page(cx, &mut view, tab);
 
-        let sftp_tree = view.node("sftp_tree");
         let tree_host = view.node("saved_tree");
-
         let sessions = SessionTree::build(cx, tree_host);
         self.sidebar_ui = Some(SidebarUi { view, sessions });
-        self.sftp = Some(super::sftp_panel::SftpUi::build(cx, sftp_tree));
+        if tab == 1 {
+            self.maybe_build_sftp(cx);
+        }
         self.refresh_saved_tree();
-        self.refresh_sftp_tree();
         root
+    }
+
+    /// 按需挂载 SFTP 树：仅当侧栏开启、处于 SFTP 页、且 SFTP 已连接时才 build。
+    pub(super) fn maybe_build_sftp(&mut self, cx: &mut Ctx<'_>) {
+        let (should_build, sftp_tree) = {
+            let Ok(shared) = self.shared.lock() else {
+                return;
+            };
+            if !shared.sftp.open || self.sidebar_tab != 1 || shared.sftp.path.is_empty() {
+                return;
+            }
+            // 需要重新获取 view 中的 sftp_tree 节点
+            if let Some(sidebar) = self.sidebar_ui.as_ref() {
+                (true, sidebar.view.node("sftp_tree"))
+            } else {
+                return;
+            }
+        };
+        if should_build && self.sftp.is_none() {
+            self.sftp = Some(super::sftp_panel::SftpUi::build(cx, sftp_tree));
+            self.refresh_sftp_tree();
+        }
     }
 
     /// 把保存记录 / 文件夹推给会话树；结构对齐由 `Tree` 自己完成。

@@ -27,6 +27,12 @@ use crate::term::Terminal;
 
 const TIMER_BLINK: u64 = 1;
 const BLINK_SECONDS: f64 = 0.53;
+/// 终端最小/最大列数（字符网格宽度）。
+const TERM_MIN_COLS: f64 = 20.0;
+const TERM_MAX_COLS: f64 = 400.0;
+/// 终端最小/最大行数（字符网格高度）。
+const TERM_MIN_ROWS: f64 = 6.0;
+const TERM_MAX_ROWS: f64 = 200.0;
 
 /// 被动键盘捕获面：字段固定，只有 IME 开关随 `Shared` 变化。
 fn capture_data(ime: bool) -> NodeData {
@@ -385,10 +391,10 @@ impl Component for TerminalView {
             .map(|terminal| {
                 let cell = terminal.cell_width().max(1.0);
                 // 向下取整：保证最后一列完整落在矩形内。
-                let cols = (size.width.max(1.0) / cell).floor().clamp(20.0, 400.0) as usize;
+                let cols = (size.width.max(1.0) / cell).floor().clamp(TERM_MIN_COLS, TERM_MAX_COLS) as usize;
                 let rows = (size.height / terminal.cell_height())
                     .floor()
-                    .clamp(6.0, 200.0) as usize;
+                    .clamp(TERM_MIN_ROWS, TERM_MAX_ROWS) as usize;
                 (cols, rows)
             })
             .unwrap_or((80, 24));

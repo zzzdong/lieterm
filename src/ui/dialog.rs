@@ -36,6 +36,9 @@ pub(super) struct DialogForm {
     tab: usize,
     /// 本地 shell 选中项。
     shell: usize,
+    /// 打开对话框时捕获的终端网格尺寸（用于 SSH 连接初始化）。
+    term_cols: u32,
+    term_rows: u32,
 }
 
 impl DialogForm {
@@ -73,7 +76,7 @@ impl DialogForm {
         }
     }
 
-    /// 点「连接」要发出的动作：本地起 shell，SSH 以 80×24 起会话。
+    /// 点「连接」要发出的动作：本地起 shell，SSH 以当前终端网格尺寸起会话。
     fn connect_action(&self) -> UiAction {
         if self.tab == 0 {
             UiAction::OpenLocal {
@@ -89,8 +92,8 @@ impl DialogForm {
                     identity: (!self.identity.trim().is_empty())
                         .then(|| self.identity.trim().to_owned()),
                     known_hosts: None,
-                    cols: 80,
-                    rows: 24,
+                    cols: self.term_cols.max(20),
+                    rows: self.term_rows.max(6),
                 },
             }
         }
@@ -134,6 +137,19 @@ impl Root {
         if self.dialog.is_some() {
             return;
         }
+        // 捕获当前终端网格尺寸，供 SSH 连接初始化使用。
+        let (term_cols, term_rows) = {
+            let shared = self.shared.lock().ok();
+            let term = shared
+                .as_ref()
+                .and_then(|s| s.active_session())
+                .and_then(|session| session.terminal.lock().ok());
+            term.map(|t| (t.cols() as u32, t.rows() as u32))
+                .unwrap_or((80, 24))
+        };
+        self.form.term_cols = term_cols;
+        self.form.term_rows = term_rows;
+
         let handle = cx.open_overlay(
             OverlaySpec::centered()
                 .mask(Color::rgba(0x80, 0x80, 0x80, 130))
