@@ -12,6 +12,8 @@ anyhow = "1"
 russh-sftp = "4.0.0"
 # SSH 终端上的 rz / sz：调用方驱动的 ZMODEM 状态机。
 zmodem2 = "0.7"
+# 终端右键菜单粘贴需要读取系统剪贴板（与 weaveui 使用同一版本/特性复用构建）。
+arboard = { version = "3.6", default-features = false }
 # 上传 / 下载用系统原生文件选择框。
 rfd = "0.18"
 

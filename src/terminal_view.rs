@@ -27,6 +27,10 @@ use crate::term::Terminal;
 
 const TIMER_BLINK: u64 = 1;
 const BLINK_SECONDS: f64 = 0.53;
+/// 有选区时终端右键菜单：顺序 复制 / 粘贴 / 选择全部。
+const MENU_WITH_SELECTION: [&str; 3] = ["复制", "粘贴", "选择全部"];
+/// 无选区时「复制」不出现。
+const MENU_PLAIN: [&str; 2] = ["粘贴", "选择全部"];
 /// 终端最小/最大列数（字符网格宽度）。
 const TERM_MIN_COLS: f64 = 20.0;
 const TERM_MAX_COLS: f64 = 400.0;
@@ -58,8 +62,9 @@ pub struct TerminalView {
     root: Element,
     image: Element,
     capture: Element,
-    /// 终端右键菜单：只有「复制」一项，无选区时禁用。
-    menu: Option<MenuItem>,
+    /// 终端右键菜单：有选区时含「复制」，无选区时不显示该项。
+    menu_selection: Option<MenuItem>,
+    menu_plain: Option<MenuItem>,
     last_size: Size,
     last_scale: f64,
     last_cols: usize,
@@ -82,7 +87,8 @@ impl TerminalView {
             root: Element::default(),
             image: Element::default(),
             capture: Element::default(),
-            menu: None,
+            menu_selection: None,
+            menu_plain: None,
             last_size: Size::new(0.0, 0.0),
             last_scale: -1.0,
             last_cols: 0,
@@ -150,6 +156,90 @@ impl TerminalView {
             .then(|| terminal.selection_text())
             .filter(|text| !text.is_empty())
     }
+
+    fn copy_selection(&self, cx: &mut Ctx<'_>) {
+        if let Some(text) = self.selection_text() {
+            cx.set_clipboard(text);
+        }
+    }
+
+    fn select_all(&self) {
+        if let Some(terminal) = self.active_terminal()
+            && let Ok(mut terminal) = terminal.lock()
+        {
+            terminal.select_all();
+        }
+        self.mark_dirty();
+    }
+
+    /// 读取剪贴板并按 bracketed paste 模式编码后写入当前会话输入。
+    fn paste_clipboard(&self) {
+        let Some(text) = read_clipboard_text() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let bracketed = self
+            .active_terminal()
+            .and_then(|terminal| {
+                terminal
+                    .lock()
+                    .ok()
+                    .map(|terminal| terminal.bracketed_paste_enabled())
+            })
+            .unwrap_or(false);
+        self.send_input(paste_bytes(&text, bracketed));
+    }
+}
+
+/// 终端粘贴编码：普通模式把换行归一成 `\r`；bracketed paste 保留原文并包上
+/// DECSET 2004 起止序列，让 shell 把多行内容当作一次粘贴处理。
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        let mut bytes = Vec::with_capacity(text.len() + 12);
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        return bytes;
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                normalized.push('\r');
+            }
+            '\n' => normalized.push('\r'),
+            _ => normalized.push(ch),
+        }
+    }
+    normalized.into_bytes()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLIPBOARD: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_clipboard(text: Option<&str>) {
+    TEST_CLIPBOARD.with(|slot| *slot.borrow_mut() = text.map(str::to_owned));
+}
+
+fn read_clipboard_text() -> Option<String> {
+    #[cfg(test)]
+    {
+        TEST_CLIPBOARD.with(|slot| slot.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        arboard::Clipboard::new().ok()?.get_text().ok()
+    }
 }
 
 impl Component for TerminalView {
@@ -185,7 +275,8 @@ impl Component for TerminalView {
         });
 
         // 右键菜单是程序化上下文菜单：没有可见触发器，不占布局。
-        self.menu = Some(MenuItem::build_context(cx, &["复制"]));
+        self.menu_selection = Some(MenuItem::build_context(cx, &MENU_WITH_SELECTION));
+        self.menu_plain = Some(MenuItem::build_context(cx, &MENU_PLAIN));
 
         let in_session = self
             .shared
@@ -221,11 +312,22 @@ impl Component for TerminalView {
         if let RawCommand::ContextClick { key, x, y, .. } = command
             && *key == self.capture
         {
-            // 右键菜单落在终端画面：复制项随选区有无实时启用 / 禁用。
-            let Some(menu) = &self.menu else {
+            // 右键菜单落在终端画面：无选区时不显示「复制」项。
+            if let Some(menu) = &self.menu_selection {
+                menu.close(cx);
+            }
+            if let Some(menu) = &self.menu_plain {
+                menu.close(cx);
+            }
+            let has_selection = self.selection_text().is_some();
+            let menu = if has_selection {
+                self.menu_selection.as_ref()
+            } else {
+                self.menu_plain.as_ref()
+            };
+            let Some(menu) = menu else {
                 return false;
             };
-            menu.set_item_enabled(cx, 0, self.selection_text().is_some());
             menu.open_at(cx, *x, *y);
             return true;
         }
@@ -278,19 +380,36 @@ impl Component for TerminalView {
         action: &mut dyn std::any::Any,
         cx: &mut Ctx<'_>,
     ) -> bool {
-        let Some(menu) = &self.menu else {
+        let Some(MenuItemAction::Selected(index)) = action.downcast_ref::<MenuItemAction>() else {
             return false;
         };
-        if menu.handle(cx).id != from {
-            return false;
+        let index = *index;
+        let with_selection = self
+            .menu_selection
+            .as_ref()
+            .is_some_and(|menu| menu.handle(cx).id == from);
+        let plain = self
+            .menu_plain
+            .as_ref()
+            .is_some_and(|menu| menu.handle(cx).id == from);
+        if with_selection {
+            match index {
+                0 => self.copy_selection(cx),
+                1 => self.paste_clipboard(),
+                2 => self.select_all(),
+                _ => return false,
+            }
+            true
+        } else if plain {
+            match index {
+                0 => self.paste_clipboard(),
+                1 => self.select_all(),
+                _ => return false,
+            }
+            true
+        } else {
+            false
         }
-        let Some(MenuItemAction::Selected(0)) = action.downcast_ref::<MenuItemAction>() else {
-            return false;
-        };
-        if let Some(text) = self.selection_text() {
-            cx.set_clipboard(text);
-        }
-        true
     }
 
     fn on(&mut self, event: &UiEvent, cx: &mut Ctx<'_>) -> EventFlow {

@@ -11,7 +11,7 @@ use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     grid::{Dimensions, Scroll},
     index::{Column, Line, Point as GridPoint},
-    term::{Config as TermConfig, Term, cell::Flags},
+    term::{Config as TermConfig, Term, TermMode, cell::Flags},
     vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Processor, Rgb},
 };
 use weaveui::{
@@ -428,6 +428,36 @@ impl Terminal {
 
     pub fn has_selection(&self) -> bool {
         self.selection_range().is_some()
+    }
+
+    /// 全选：从最早的回滚行选到最后一个有内容的单元格（避免把尾部空行也选进来）。
+    pub fn select_all(&mut self) {
+        let history = self.term.grid().history_size() as i32;
+        let last_row = self.rows as i32 - 1;
+        let mut end = None;
+        'lines: for line in (-history..=last_row).rev() {
+            let row = &self.term.grid()[Line(line)];
+            for col in (0..self.cols).rev() {
+                if row[Column(col)].c != ' ' {
+                    end = Some(SelectionPoint { line, column: col });
+                    break 'lines;
+                }
+            }
+        }
+        self.selection = end.map(|end| {
+            (
+                SelectionPoint {
+                    line: -history,
+                    column: 0,
+                },
+                end,
+            )
+        });
+    }
+
+    /// 终端是否开启了 bracketed paste（DECSET 2004）。
+    pub fn bracketed_paste_enabled(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
     /// 选区的可读文本（按行拼接，末尾空白裁掉）。
@@ -932,6 +962,15 @@ mod tests {
         term.finish_selection();
         assert!(!term.has_selection());
         assert_eq!(term.selection_text(), "");
+    }
+
+    #[test]
+    fn select_all_covers_lines_without_trailing_blank_rows() {
+        let mut term = Terminal::new(20, 5, test_font(8.0));
+        term.advance(b"hello world\r\nsecond line");
+        term.select_all();
+        assert!(term.has_selection());
+        assert_eq!(term.selection_text(), "hello world\nsecond line");
     }
 
     #[test]

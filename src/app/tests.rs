@@ -1391,9 +1391,9 @@ fn right_click_menu_copies_the_selected_text() {
     assert!(runtime.store().overlays().is_empty(), "选中后菜单收起");
 }
 
-/// 没有选区时右键菜单仍打开，但「复制」禁用，点击不写剪贴板。
+/// 没有选区时右键菜单不出现「复制」，只显示「粘贴」「选择全部」。
 #[test]
-fn right_click_menu_disables_copy_without_a_selection() {
+fn right_click_menu_hides_copy_without_a_selection() {
     let (_shared, mut runtime, mut host) = session_runtime(b"hello world");
     let bounds = terminal_bounds(&runtime);
 
@@ -1401,24 +1401,140 @@ fn right_click_menu_disables_copy_without_a_selection() {
     runtime.secondary_up(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
     runtime.run_frame(&mut host, 0.016);
     assert_eq!(runtime.store().overlays().len(), 1, "右键应打开菜单");
+    let menu = runtime.store().overlays()[0].root;
+    assert!(
+        !has_text(runtime.store(), menu, "复制"),
+        "无选区不应出现复制项"
+    );
+    assert!(has_text(runtime.store(), menu, "粘贴"), "菜单缺少粘贴项");
+    assert!(
+        has_text(runtime.store(), menu, "选择全部"),
+        "菜单缺少选择全部项"
+    );
+}
 
-    let copy_row = menu_row(&runtime, runtime.store().overlays()[0].root, "复制");
+/// 右键粘贴：把剪贴板内容按换行规则写入当前会话输入；bracketed paste 模式保留原文并包裹。
+#[test]
+fn right_click_menu_pastes_clipboard_into_session() {
+    let (shared, mut runtime, mut host) = session_runtime(b"hello world");
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel();
+    if let Ok(mut shared) = shared.lock()
+        && let Some(session) = shared.sessions.first_mut()
+        && let Ok(mut slot) = session.input.lock()
+    {
+        *slot = Some(input_tx);
+    }
+    let bounds = terminal_bounds(&runtime);
+    crate::terminal_view::set_test_clipboard(Some("echo hi\nthere\r\n"));
+
+    runtime.secondary_down(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
+    runtime.secondary_up(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
+    runtime.run_frame(&mut host, 0.016);
+    let paste_row = menu_row(&runtime, runtime.store().overlays()[0].root, "粘贴");
     let center = runtime
         .store()
-        .get(copy_row)
-        .expect("复制项存在")
+        .get(paste_row)
+        .expect("粘贴项存在")
         .layout()
         .bounds()
         .center();
     runtime.pointer_down(center.x, center.y);
     runtime.pointer_up(center.x, center.y);
     runtime.run_frame(&mut host, 0.016);
-    assert_eq!(host.clipboard.as_deref(), None, "无选区不应复制");
-    assert_eq!(
-        runtime.store().overlays().len(),
-        1,
-        "禁用项点击后菜单保持打开"
+    match input_rx.try_recv().expect("粘贴应写入会话输入") {
+        crate::app::UiEvent::Input(bytes) => {
+            assert_eq!(bytes, b"echo hi\rthere\r", "普通粘贴应归一化换行");
+        }
+        other => panic!("输入事件类型不符：{other:?}"),
+    }
+    assert!(runtime.store().overlays().is_empty(), "粘贴后菜单收起");
+
+    // 终端开启 bracketed paste 后保留原文并包上 2004 起止序列。
+    if let Ok(shared) = shared.lock()
+        && let Some(session) = shared.sessions.first()
+    {
+        session
+            .terminal
+            .lock()
+            .expect("终端锁")
+            .advance(b"\x1b[?2004h");
+    }
+    crate::terminal_view::set_test_clipboard(Some("a\nb"));
+    runtime.secondary_down(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
+    runtime.secondary_up(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
+    runtime.run_frame(&mut host, 0.016);
+    let paste_row = menu_row(&runtime, runtime.store().overlays()[0].root, "粘贴");
+    let center = runtime
+        .store()
+        .get(paste_row)
+        .expect("粘贴项存在")
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(center.x, center.y);
+    runtime.pointer_up(center.x, center.y);
+    runtime.run_frame(&mut host, 0.016);
+    match input_rx.try_recv().expect("bracketed 粘贴应写入会话输入") {
+        crate::app::UiEvent::Input(bytes) => {
+            assert_eq!(bytes, b"\x1b[200~a\nb\x1b[201~");
+        }
+        other => panic!("输入事件类型不符：{other:?}"),
+    }
+    crate::terminal_view::set_test_clipboard(None);
+}
+
+/// 右键「选择全部」选中终端内容；随后菜单才出现「复制」，且顺序为复制/粘贴/选择全部。
+#[test]
+fn right_click_menu_select_all_enables_copy() {
+    let (shared, mut runtime, mut host) = session_runtime(b"hello world\r\nsecond line");
+    let bounds = terminal_bounds(&runtime);
+
+    runtime.secondary_down(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
+    runtime.secondary_up(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
+    runtime.run_frame(&mut host, 0.016);
+    let select_row = menu_row(&runtime, runtime.store().overlays()[0].root, "选择全部");
+    let center = runtime
+        .store()
+        .get(select_row)
+        .expect("选择全部项存在")
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(center.x, center.y);
+    runtime.pointer_up(center.x, center.y);
+    runtime.run_frame(&mut host, 0.016);
+
+    let selected = shared
+        .lock()
+        .expect("共享状态")
+        .sessions
+        .first()
+        .expect("会话存在")
+        .terminal
+        .lock()
+        .expect("终端锁")
+        .selection_text();
+    assert_eq!(selected, "hello world\nsecond line");
+
+    runtime.secondary_down(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
+    runtime.secondary_up(bounds.min_x() + 20.0, bounds.min_y() + 9.0);
+    runtime.run_frame(&mut host, 0.016);
+    let menu = runtime.store().overlays()[0].root;
+    let y = |label: &str| {
+        runtime
+            .store()
+            .get(menu_row(&runtime, menu, label))
+            .expect("菜单项存在")
+            .layout()
+            .bounds()
+            .min_y()
+    };
+    assert!(
+        has_text(runtime.store(), menu, "复制"),
+        "有选区应出现复制项"
     );
+    assert!(y("复制") < y("粘贴"), "复制应排在粘贴之前");
+    assert!(y("粘贴") < y("选择全部"), "粘贴应排在选择全部之前");
 }
 
 /// 会话页运行时：终端里有 `bytes` 输出，已跑两帧完成布局。

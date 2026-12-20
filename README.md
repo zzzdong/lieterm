@@ -170,7 +170,7 @@ LIETERM_PODMAN_IT=1 cargo test podman_ -- --nocapture --test-threads=1
 - SFTP 支持树浏览、多文件与整目录递归上传 / 下载；无进度条与断点续传。
 - ZMODEM 单文件上限 4GB，未接入断点续传 / 崩溃恢复。
 - `known_hosts` 只核对明文 hostname；`|1|` hashed hostname 条目按"未知"处理，不会误报不匹配（也不会被复用）。
-- 终端鼠标支持拖选与右键复制；OSC52 剪贴板透传、鼠标上报（SGR）尚未实现。
+- 终端鼠标支持拖选与右键菜单（复制 / 粘贴 / 选择全部；无选区时不显示复制项，粘贴支持 bracketed paste）；OSC52 剪贴板透传、鼠标上报（SGR）尚未实现。
 - 宽字符按**列位置**绘制：每个宽字符单独成段，起点为 `col × cell_width`；窄字符按
   "列连续 + 同色同属性"成段，段起点同样是 `col × cell_width`。parley 只负责字形与段内
   排版，跨段位置全部由列号决定。像素级核对：20 个 CJK 后的 `X` 与 40 个 ASCII 后的
