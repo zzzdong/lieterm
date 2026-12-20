@@ -22,7 +22,7 @@ use weaveui::widget::{Component, Ctx, MenuItem, MenuItemAction, WidgetHandle};
 
 use crate::app::UiEvent as BackendEvent;
 use crate::keys;
-use crate::session::{Screen, Shared};
+use crate::session::Shared;
 use crate::term::Terminal;
 
 const TIMER_BLINK: u64 = 1;
@@ -190,7 +190,7 @@ impl Component for TerminalView {
         let in_session = self
             .shared
             .lock()
-            .map(|shared| shared.screen() == Screen::Session)
+            .map(|shared| shared.screen().shows_terminal())
             .unwrap_or(false);
         if in_session {
             if let Some(terminal) = self.active_terminal()
@@ -254,7 +254,7 @@ impl Component for TerminalView {
         let in_session = self
             .shared
             .lock()
-            .map(|shared| shared.screen() == Screen::Session)
+            .map(|shared| shared.screen().shows_terminal())
             .unwrap_or(false);
         if !in_session {
             return true;
@@ -353,7 +353,7 @@ impl Component for TerminalView {
             cx.set_data(self.capture, capture_data(ime));
         }
         // 连接中 / 失败时不显示空白画布，由外壳的空态区接管这块空间。
-        let visible = screen == Screen::Session;
+        let visible = screen.shows_terminal();
         if visible != self.visible {
             self.visible = visible;
             cx.edit_layout(self.root, |layout| {

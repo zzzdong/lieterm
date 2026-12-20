@@ -24,8 +24,18 @@ pub enum Screen {
     #[default]
     Idle,
     Connecting,
+    /// 认证阶段等待用户在终端里输入（密码 / 键盘交互提示）。
+    Prompt,
     Session,
     Failed,
+}
+
+impl Screen {
+    /// 是否显示终端画布并接收键盘输入（已连接，或连接中等待输入密码）。
+    #[must_use]
+    pub fn shows_terminal(self) -> bool {
+        matches!(self, Self::Session | Self::Prompt)
+    }
 }
 
 /// 一个标签页持有的连接配方：复制会话时按它重新建连。
@@ -136,6 +146,7 @@ impl Shared {
         self.active_session()
             .map_or("", |session| match session.screen {
                 Screen::Connecting => "正在连接…",
+                Screen::Prompt => "等待认证输入…",
                 Screen::Failed => "连接失败",
                 Screen::Session | Screen::Idle => session.title.as_str(),
             })

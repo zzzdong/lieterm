@@ -5,6 +5,7 @@
 //!   之后同一主机密钥变化即**拒绝连接**（防中间人）；
 //! - 连接 15s 超时；keepalive 20s × 3；
 //! - 认证顺序：指定的私钥（或 `~/.ssh/id_*`）→ 密码 → 键盘交互（密码回填）；
+//!   未填写密码时，若终端会话可交互就在终端里提示输入（最多 3 次）；
 //! - `~/.ssh/config` 的 `HostName` / `Port` / `User` / `IdentityFile` / `ProxyJump` 作为兜底；
 //! - 跳板机（ProxyJump）：支持 `[user@]host[:port]` 与逗号分隔的多跳链，经 `direct-tcpip` 转发。
 
@@ -71,6 +72,102 @@ pub(crate) struct AuthSession {
     pub handle: client::Handle<ClientHandler>,
     pub label: String,
     pub jumps: Vec<client::Handle<ClientHandler>>,
+}
+
+/// 认证阶段的终端交互：把提示写入终端，并从会话输入通道读取用户输入。
+struct AuthPrompt<'a> {
+    input: &'a mut UnboundedReceiver<UiEvent>,
+    bridge: &'a Bridge,
+    /// 认证期间到达的终端尺寸，认证成功后作为 PTY 初始尺寸。
+    last_size: Option<(u32, u32)>,
+    /// 是否已通知界面切到认证提示态。
+    active: bool,
+}
+
+impl<'a> AuthPrompt<'a> {
+    fn new(input: &'a mut UnboundedReceiver<UiEvent>, bridge: &'a Bridge) -> Self {
+        Self {
+            input,
+            bridge,
+            last_size: None,
+            active: false,
+        }
+    }
+
+    fn write(&self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.bridge.notify(SshEvent::Data(bytes.to_vec()));
+        }
+    }
+
+    fn write_text(&self, text: &str) {
+        self.write(text.as_bytes());
+    }
+
+    /// 在终端显示提示并读取一行输入；返回 `None` 表示用户取消（Ctrl+C / Ctrl+D）。
+    async fn read_line(&mut self, prompt: &str, echo: bool) -> Result<Option<String>> {
+        if !self.active {
+            self.active = true;
+            self.bridge.notify(SshEvent::AuthPrompt);
+        }
+        self.write_text(prompt);
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let Some(event) = self.input.recv().await else {
+                bail!("终端输入通道已关闭");
+            };
+            match event {
+                UiEvent::Input(bytes) => {
+                    for byte in bytes {
+                        match byte {
+                            0x03 => {
+                                self.write_text("^C\r\n");
+                                return Ok(None);
+                            }
+                            0x04 if buf.is_empty() => {
+                                self.write_text("\r\n");
+                                return Ok(None);
+                            }
+                            b'\r' | b'\n' => {
+                                self.write_text("\r\n");
+                                return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+                            }
+                            0x7f | 0x08 => {
+                                let removed = buf.pop();
+                                if removed.is_some_and(|b| (b & 0xc0) == 0x80) {
+                                    while buf.last().is_some_and(|b| (b & 0xc0) == 0x80) {
+                                        buf.pop();
+                                    }
+                                    buf.pop();
+                                }
+                                if removed.is_some() && echo {
+                                    self.write_text("\x08 \x08");
+                                }
+                            }
+                            0x15 => {
+                                while buf.pop().is_some() {
+                                    if echo {
+                                        self.write_text("\x08 \x08");
+                                    }
+                                }
+                            }
+                            b if b >= 0x20 && b != 0x7f => {
+                                buf.push(b);
+                                if echo {
+                                    self.write(&[b]);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                UiEvent::Resize { cols, rows, .. } => {
+                    self.last_size = Some((cols, rows));
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -234,11 +331,16 @@ where
 }
 
 /// 按「指定私钥 / 自动扫描 → 密码 → 键盘交互」的顺序认证一个已握手的连接。
+///
+/// 密码为空且提供了终端交互入口时，公钥失败后会在终端提示输入密码（最多 3 次），
+/// 再按服务端允许的方式回退到交互式 keyboard-interactive。
 async fn authenticate_session(
     session: &mut client::Handle<ClientHandler>,
     user: &str,
     password: &str,
     identity: Option<PathBuf>,
+    host: &str,
+    prompt: Option<&mut AuthPrompt<'_>>,
 ) -> Result<()> {
     let mut authenticated = false;
     if let Some(path) = identity.or_else(scan_identity) {
@@ -254,26 +356,137 @@ async fn authenticate_session(
             Err(err) => eprintln!("[lieterm] 读取私钥 {} 失败：{err}", path.display()),
         }
     }
-    // 空密码也是合法的密码认证尝试（服务端 PermitEmptyPasswords yes 时可通过），
-    // 不能因为密码为空就跳过这一轮。
-    if !authenticated {
+    let interactive = prompt.is_some() && password.is_empty();
+    if !authenticated && password.is_empty() {
+        if let Some(prompt) = prompt {
+            authenticated = authenticate_interactive(session, user, host, prompt).await?;
+        } else {
+            // 没有终端可交互（SFTP / 测试）：保留空密码尝试，兼容 PermitEmptyPasswords。
+            let auth = session
+                .authenticate_password(user, password)
+                .await
+                .context("密码认证失败")?;
+            authenticated = auth.success();
+        }
+    } else if !authenticated {
         let auth = session
             .authenticate_password(user, password)
             .await
             .context("密码认证失败")?;
         authenticated = auth.success();
+        if !authenticated {
+            authenticated = keyboard_interactive(session, user, password).await?;
+        }
     }
     if !authenticated {
-        authenticated = keyboard_interactive(session, user, password).await?;
-    }
-    if !authenticated {
+        if interactive {
+            bail!("认证失败：密码认证被拒绝");
+        }
+        if password.is_empty() {
+            bail!("认证失败：公钥认证未通过，且没有填写密码；请填写密码或指定私钥");
+        }
         bail!("认证失败：公钥、密码与键盘交互均被拒绝");
     }
     Ok(())
 }
 
+/// 终端交互认证：先最多 3 次密码提示，服务端仍提供 keyboard-interactive 时再逐项提示。
+async fn authenticate_interactive(
+    session: &mut client::Handle<ClientHandler>,
+    user: &str,
+    host: &str,
+    prompt: &mut AuthPrompt<'_>,
+) -> Result<bool> {
+    use russh::MethodKind;
+    use russh::client::AuthResult;
+
+    let prompt_text = format!("{user}@{host}'s password: ");
+    let mut allow_password = true;
+    let mut allow_keyboard = false;
+    for attempt in 0..3 {
+        if !allow_password {
+            break;
+        }
+        let Some(entered) = prompt.read_line(&prompt_text, false).await? else {
+            bail!("认证已取消");
+        };
+        match session
+            .authenticate_password(user, entered)
+            .await
+            .context("密码认证失败")?
+        {
+            AuthResult::Success => return Ok(true),
+            AuthResult::Failure {
+                remaining_methods, ..
+            } => {
+                allow_password = remaining_methods.contains(&MethodKind::Password);
+                allow_keyboard = remaining_methods.contains(&MethodKind::KeyboardInteractive);
+                if allow_password && attempt < 2 {
+                    prompt.write_text("Permission denied, please try again.\r\n");
+                }
+            }
+        }
+    }
+    if allow_keyboard {
+        return keyboard_interactive_prompt(session, user, prompt).await;
+    }
+    Ok(false)
+}
+
+/// 交互式 keyboard-interactive：把服务端每个提问/说明原样展示在终端里。
+async fn keyboard_interactive_prompt(
+    session: &mut client::Handle<ClientHandler>,
+    user: &str,
+    prompt: &mut AuthPrompt<'_>,
+) -> Result<bool> {
+    use client::KeyboardInteractiveAuthResponse;
+
+    let mut response = session
+        .authenticate_keyboard_interactive_start(user, None::<String>)
+        .await
+        .context("键盘交互认证失败")?;
+    loop {
+        match response {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                if !name.is_empty() {
+                    prompt.write_text(&format!("{name}\r\n"));
+                }
+                if !instructions.is_empty() {
+                    prompt.write_text(&format!("{instructions}\r\n"));
+                }
+                let mut answers = Vec::with_capacity(prompts.len());
+                for item in prompts {
+                    let Some(answer) = prompt.read_line(&item.prompt, item.echo).await? else {
+                        bail!("认证已取消");
+                    };
+                    answers.push(answer);
+                }
+                response = session
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await
+                    .context("键盘交互回答失败")?;
+            }
+        }
+    }
+}
+
 /// 建立已认证的 SSH 会话；返回句柄、状态栏标签与跳板机连接。
+///
+/// SFTP 与测试没有终端交互入口，密码为空时按非交互流程处理。
 pub(crate) async fn connect_authenticated(options: AuthOptions) -> Result<AuthSession> {
+    connect_authenticated_inner(options, None).await
+}
+
+async fn connect_authenticated_inner(
+    options: AuthOptions,
+    mut prompt: Option<&mut AuthPrompt<'_>>,
+) -> Result<AuthSession> {
     let resolved = if options.host.parse::<IpAddr>().is_ok() {
         ssh_config::Resolved::default()
     } else {
@@ -286,10 +499,11 @@ pub(crate) async fn connect_authenticated(options: AuthOptions) -> Result<AuthSe
     } else {
         options.port
     };
-    let user = if options.user.is_empty() {
-        resolved.user.unwrap_or_default()
+    // 与 OpenSSH 一致：未填用户名时先用 ssh config 的 User，再回退到当前系统用户。
+    let user = if options.user.trim().is_empty() {
+        resolved.user.unwrap_or_else(|| local_username(""))
     } else {
-        options.user.clone()
+        options.user.trim().to_owned()
     };
     if user.is_empty() {
         bail!("没有用户名：请在连接对话框填写，或在 ~/.ssh/config 里配置 User");
@@ -362,9 +576,16 @@ pub(crate) async fn connect_authenticated(options: AuthOptions) -> Result<AuthSe
             )
             .await?
         };
-        authenticate_session(&mut session, &hop.user, &hop.password, hop.identity.clone())
-            .await
-            .with_context(|| format!("跳板机 {}@{}:{}", hop.user, hop.host, hop.port))?;
+        authenticate_session(
+            &mut session,
+            &hop.user,
+            &hop.password,
+            hop.identity.clone(),
+            &hop.host,
+            prompt.as_deref_mut(),
+        )
+        .await
+        .with_context(|| format!("跳板机 {}@{}:{}", hop.user, hop.host, hop.port))?;
         jump_handles.push(session);
     }
 
@@ -389,7 +610,15 @@ pub(crate) async fn connect_authenticated(options: AuthOptions) -> Result<AuthSe
     } else {
         establish_tcp(config, &host, port, known, target_label).await?
     };
-    authenticate_session(&mut session, &user, &options.password, identity).await?;
+    authenticate_session(
+        &mut session,
+        &user,
+        &options.password,
+        identity,
+        &host,
+        prompt,
+    )
+    .await?;
 
     let label = if hops.is_empty() {
         format!("{user}@{host}:{port}")
@@ -490,6 +719,8 @@ impl SshConnection {
     ) {
         let connection = self.clone();
         handle.spawn(async move {
+            // 复用连接上的新 channel 也需要通知界面切到会话态，否则标签会一直停在“正在连接…”。
+            bridge.notify(SshEvent::Connected(connection.label().to_owned()));
             if let Err(err) = connection.run_channel(cols, rows, input, &bridge).await {
                 eprintln!("[lieterm] SSH channel 错误：{err:#}");
                 bridge.notify(SshEvent::Error(format!("{err:#}")));
@@ -825,13 +1056,13 @@ async fn settle(
 
 pub fn spawn(
     handle: &tokio::runtime::Handle,
-    options: ConnectOptions,
-    input: UnboundedReceiver<UiEvent>,
+    mut options: ConnectOptions,
+    mut input: UnboundedReceiver<UiEvent>,
     bridge: Bridge,
     on_ready: impl FnOnce(Arc<SshConnection>) + Send + 'static,
 ) {
     handle.spawn(async move {
-        match connect_authenticated(AuthOptions {
+        let auth_options = AuthOptions {
             host: options.host.clone(),
             port: options.port,
             user: options.user.clone(),
@@ -840,9 +1071,17 @@ pub fn spawn(
             jump: options.jump.clone(),
             jump_password: options.jump_password.clone(),
             known_hosts: options.known_hosts.clone(),
-        })
-        .await
-        {
+        };
+        let result = {
+            let mut prompt = AuthPrompt::new(&mut input, &bridge);
+            let result = connect_authenticated_inner(auth_options, Some(&mut prompt)).await;
+            if let Some((cols, rows)) = prompt.last_size {
+                options.cols = cols;
+                options.rows = rows;
+            }
+            result
+        };
+        match result {
             Ok(auth) => {
                 let connection = Arc::new(SshConnection::new(auth.handle, auth.label, auth.jumps));
                 on_ready(Arc::clone(&connection));
@@ -1095,7 +1334,8 @@ mod tests {
                 })) => panic!("SSH 错误：{err}"),
                 Ok(Some(SessionEvent {
                     event:
-                        SshEvent::ZmodemRequest { .. }
+                        SshEvent::AuthPrompt
+                        | SshEvent::ZmodemRequest { .. }
                         | SshEvent::ZmodemNotice(_)
                         | SshEvent::ZmodemTransferStarted { .. }
                         | SshEvent::ZmodemTransferProgress { .. }

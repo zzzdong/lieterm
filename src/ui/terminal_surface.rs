@@ -3,7 +3,8 @@
 //! 标签栏是增量的：会话集合变化时只增删 / 重排页签行，不再整块重建工作区。
 
 use weaveui::dom::{
-    AlignItems, Cursor, Element, FlexDirection, FontSpec, Length, NodeData, PointerEvents, WidgetId,
+    AlignItems, Cursor, Element, FlexDirection, FontSpec, JustifyContent, Length, NodeData,
+    PointerEvents, WidgetId,
 };
 use weaveui::geom::{Color, Edges};
 use weaveui::markup::Built;
@@ -116,15 +117,25 @@ impl TabRow {
             },
         );
         label.set_pointer_events(cx, PointerEvents::None);
-        let close_btn = cx.create_child(
-            row,
+        // Icon 本身不参与命中测试：用一个可命中的小盒子包住图标作为关闭热区。
+        let close_btn = cx.create_child(row, NodeData::Div);
+        cx.edit_layout(close_btn, |layout| {
+            layout.width = Length::px(18.0);
+            layout.height = Length::px(18.0);
+            layout.direction = FlexDirection::Row;
+            layout.align_items = AlignItems::Center;
+            layout.justify_content = JustifyContent::Center;
+            layout.margin = Edges::new(0.0, 0.0, 0.0, 4.0);
+        });
+        let close_icon = cx.create_child(
+            close_btn,
             NodeData::Icon {
                 icon: weaveui::dom::Icon::Close,
                 size: 12.0,
             },
         );
-        cx.edit_layout(close_btn, |layout| {
-            layout.margin = Edges::new(6.0, 0.0, 0.0, 6.0);
+        cx.edit_visual(close_icon, |visual| {
+            visual.pointer_events = PointerEvents::None;
         });
         cx.edit_visual(close_btn, |visual| {
             visual.cursor = Cursor::Pointer;
@@ -151,6 +162,11 @@ fn update_tab(cx: &mut Ctx<'_>, tab: &mut TabRow, title: &str, active: bool) {
     let show_close = active;
     cx.edit_visual(tab.close_btn, |visual| {
         visual.opacity = if show_close { 1.0 } else { 0.0 };
+        visual.pointer_events = if show_close {
+            PointerEvents::Auto
+        } else {
+            PointerEvents::None
+        };
     });
 }
 

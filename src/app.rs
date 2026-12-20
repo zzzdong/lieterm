@@ -47,6 +47,8 @@ pub struct SessionEvent {
 #[derive(Clone, Debug)]
 pub enum SshEvent {
     Connected(String),
+    /// 认证阶段要在终端里显示提示并等待键盘输入（例如密码）。
+    AuthPrompt,
     Data(Vec<u8>),
     Error(String),
     Closed,
@@ -449,6 +451,12 @@ impl LietermApp {
         };
         let (input_tx, input_rx) = unbounded_channel();
         let (cols, rows) = self.attach_input(new_id, input_tx);
+        // 新 channel 与源标签共享同一条 SSH 连接，后续还能继续复制 Channel。
+        if let Ok(mut shared) = self.shared.lock()
+            && let Some(target) = shared.session_mut(new_id)
+        {
+            target.connection = Some(Arc::clone(&connection));
+        }
         connection.spawn_channel(&self.runtime, cols, rows, input_rx, self.bridge_for(new_id));
     }
 
@@ -654,6 +662,24 @@ impl AppHandler for LietermApp {
                             target.error = None;
                         }
                         if active {
+                            shared.term_dirty = true;
+                            became_active = true;
+                        }
+                    }
+                    if became_active {
+                        self.focus_pending = true;
+                    }
+                    self.notify_ui(UiNotice::Sessions);
+                }
+                SshEvent::AuthPrompt => {
+                    let mut became_active = false;
+                    if let Ok(mut shared) = self.shared.lock()
+                        && let Some(target) = shared.session_mut(session)
+                    {
+                        if target.screen != Screen::Failed {
+                            target.screen = Screen::Prompt;
+                        }
+                        if shared.active == Some(session) {
                             shared.term_dirty = true;
                             became_active = true;
                         }

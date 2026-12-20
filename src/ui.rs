@@ -294,7 +294,7 @@ impl Root {
             })
             .unwrap_or((Screen::Idle, false, String::new(), String::new(), 640.0));
         let sessions = self.session_tabs();
-        let in_session = screen == Screen::Session;
+        let in_session = screen.shows_terminal();
         let show_surface = has_sessions;
         let show_state = has_sessions && !in_session;
 
@@ -326,7 +326,7 @@ impl Root {
                     };
                     (message, cx.theme().error(Shade::Base))
                 }
-                Screen::Idle | Screen::Session => {
+                Screen::Idle | Screen::Prompt | Screen::Session => {
                     (label.clone(), cx.theme().text(TextToken::Secondary))
                 }
             };

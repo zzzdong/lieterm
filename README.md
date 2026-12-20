@@ -69,6 +69,10 @@ cargo run --release
 - **认证顺序**：指定私钥（或 `~/.ssh/config` 的 `IdentityFile`，再回退
   `~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`）→ 密码 → 键盘交互（密码回填）。
   加密私钥会用密码字段尝试解锁一次。
+- **终端密码提示**：密码留空且公钥认证未通过时，会在终端里提示
+  `user@host's password:` 并等待输入（不回显，最多重试 3 次，Ctrl+C 取消）；
+  服务端只提供 keyboard-interactive 时按服务端提示逐项询问。用户名留空时与
+  OpenSSH 一致，依次回退 `~/.ssh/config` 的 `User` 与当前系统用户。
 - **SSH 配置**：`~/.ssh/config` 的 `HostName` / `Port` / `User` / `IdentityFile` /
   `ProxyJump` 作为兜底（支持 `*` / `?` 与 `!` 否定，首个匹配值生效）；
   `LIETERM_SSH_CONFIG` 可覆盖路径。IP 直连不走别名配置。
@@ -158,7 +162,7 @@ LIETERM_PODMAN_IT=1 cargo test podman_ -- --nocapture --test-threads=1
 
 - 镜像默认使用 `localhost/lieterm-sshd-test:latest`，不存在时会按 `tests/podman/Containerfile` 构建；可用 `LIETERM_PODMAN_IMAGE` 指定其他镜像。
 - 容器内启动三个 sshd：`2222`（密码 / 公钥）、`2223`（仅 keyboard-interactive）、`2224`（空密码），账号与密钥在镜像构建时生成。
-- 覆盖：密码 / 公钥 / keyboard-interactive / 空密码认证、shell 命令与 PTY resize、同一连接复制 Channel、`known_hosts` TOFU 记录，SFTP 上传 / 列表刷新 / 下载 / 重命名，以及经跳板机容器转发到私有网络目标的 shell 与 SFTP 操作。
+- 覆盖：密码 / 公钥 / keyboard-interactive / 空密码认证、终端交互式密码提示与重试 / 取消、shell 命令与 PTY resize、同一连接复制 Channel、`known_hosts` TOFU 记录，SFTP 上传 / 列表刷新 / 下载 / 重命名，以及经跳板机容器转发到私有网络目标的 shell 与 SFTP 操作。
 
 ## 当前限制
 

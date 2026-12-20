@@ -503,6 +503,202 @@ fn failed_session_shows_error_outside_status_bar() {
     assert!(status.contains("连接失败"), "状态栏应显示短状态");
 }
 
+#[test]
+fn tab_close_button_sends_close_action() {
+    let mut shared = Shared {
+        width: 640.0,
+        height: 400.0,
+        ..Shared::default()
+    };
+    seed_session(&mut shared, Screen::Session, "one");
+    shared.sessions.push(Session {
+        id: 2,
+        title: "two".to_owned(),
+        kind: SessionKind::Local {
+            shell: "bash".to_owned(),
+        },
+        terminal: test_terminal(),
+        input: Arc::new(Mutex::new(None)),
+        screen: Screen::Session,
+        connection: None,
+        error: None,
+    });
+    shared.active = Some(2);
+    shared.next_session_id = 3;
+    let shared = Arc::new(Mutex::new(shared));
+    let (actions, rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+    let root = runtime.store().root();
+    let mut nodes = Vec::new();
+    walk(runtime.store(), root, &mut nodes);
+    let close_nodes: Vec<Element> = nodes
+        .into_iter()
+        .filter(|node| {
+            matches!(
+                runtime.store().get(*node).map(|n| n.data()),
+                Some(NodeData::Icon {
+                    icon: weaveui::dom::Icon::Close,
+                    ..
+                })
+            )
+        })
+        .collect();
+    // 只有活动标签显示并启用关闭热区（第二个会话 id=2）。
+    let close_icon = close_nodes.last().expect("活动标签关闭图标");
+    let center = runtime
+        .store()
+        .get(*close_icon)
+        .expect("图标节点")
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(center.x, center.y);
+    runtime.pointer_up(center.x, center.y);
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+    let mut closed = None;
+    while let Ok(action) = rx.try_recv() {
+        if let UiAction::CloseTab(id) = action {
+            closed = Some(id);
+        }
+    }
+    assert_eq!(closed, Some(2), "点击标签关闭按钮应发出 CloseTab(2)");
+}
+
+#[test]
+fn tab_context_menu_can_duplicate_channel() {
+    let mut shared = Shared {
+        width: 640.0,
+        height: 400.0,
+        ..Shared::default()
+    };
+    shared.sessions.push(Session {
+        id: 1,
+        title: "host".to_owned(),
+        kind: SessionKind::Ssh {
+            options: Box::new(crate::ssh::ConnectOptions {
+                host: "127.0.0.1".to_owned(),
+                port: 22,
+                user: "alex".to_owned(),
+                password: String::new(),
+                identity: None,
+                jump: None,
+                jump_password: String::new(),
+                known_hosts: None,
+                cols: 80,
+                rows: 24,
+            }),
+        },
+        terminal: test_terminal(),
+        input: Arc::new(Mutex::new(None)),
+        screen: Screen::Session,
+        connection: None,
+        error: None,
+    });
+    shared.active = Some(1);
+    shared.next_session_id = 2;
+    let shared = Arc::new(Mutex::new(shared));
+    let (actions, rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+    let label = find_exact_text_node(runtime.store(), runtime.store().root(), "host")
+        .expect("标签文本存在");
+    let tab = parent_of(runtime.store(), runtime.store().root(), label).expect("标签行存在");
+    let center = runtime
+        .store()
+        .get(tab)
+        .expect("标签节点")
+        .layout()
+        .bounds()
+        .center();
+    runtime.secondary_down(center.x, center.y);
+    runtime.secondary_up(center.x, center.y);
+    runtime.run_frame(&mut host, 0.016);
+    assert_eq!(runtime.store().overlays().len(), 1, "标签右键应弹出菜单");
+    let menu = runtime.store().overlays()[0].root;
+    let row = menu_row(&runtime, menu, "复制 Channel（复用连接）");
+    let center = runtime
+        .store()
+        .get(row)
+        .expect("菜单项")
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(center.x, center.y);
+    runtime.pointer_up(center.x, center.y);
+    runtime.run_frame(&mut host, 0.016);
+    match rx.try_recv().expect("应发出复制 Channel 动作") {
+        UiAction::DuplicateChannel(1) => {}
+        _ => panic!("动作不是 DuplicateChannel(1)"),
+    }
+}
+
+/// 认证提示态：终端画布可见并接管键盘输入，空态遮罩不覆盖提示。
+#[test]
+fn auth_prompt_shows_terminal_for_password_input() {
+    let mut shared = Shared {
+        width: 640.0,
+        height: 400.0,
+        ..Shared::default()
+    };
+    seed_session(&mut shared, Screen::Prompt, "alex@127.0.0.1:22");
+    let shared = Arc::new(Mutex::new(shared));
+    let (actions, _rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+    let root = runtime.store().root();
+    assert!(
+        has_passive(runtime.store(), root),
+        "认证提示态必须让终端捕获面接收键盘输入"
+    );
+    assert!(
+        has_terminal_image(runtime.store(), root),
+        "认证提示态应显示终端画布"
+    );
+    assert!(
+        has_text(runtime.store(), root, "等待认证输入…"),
+        "状态栏应提示正在等待认证输入"
+    );
+    assert!(
+        !has_text(runtime.store(), root, "正在连接…"),
+        "认证提示态不应被连接中空态遮住终端"
+    );
+}
+
 /// 欢迎页快捷卡片必须真的能触发动作，而不是只画了可点击样式。
 #[test]
 fn welcome_quick_item_click_dispatches_action() {
@@ -1366,6 +1562,99 @@ fn terminal_probe_png() {
 }
 
 /// 视觉探针：设置 `LIETERM_PROBE_PNG=1` 时导出连接对话框截图。
+
+#[test]
+fn dialog_ssh_fields_reach_connect_options() {
+    use weaveui::dom::NodeData;
+    let shared = Arc::new(Mutex::new(Shared {
+        width: 640.0,
+        height: 400.0,
+        ..Shared::default()
+    }));
+    let (actions, rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            dialog_open: true,
+            ..UiConfig::default()
+        },
+    ));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    click_ssh_tab(&mut runtime);
+    runtime.run_frame(&mut host, 0.016);
+    let modal = runtime.store().top_modal_root().expect("modal");
+    let mut nodes = Vec::new();
+    walk(runtime.store(), modal, &mut nodes);
+    let inputs: Vec<Element> = nodes
+        .into_iter()
+        .filter(|node| {
+            matches!(
+                runtime.store().get(*node).map(|n| n.data()),
+                Some(NodeData::TextInput { .. })
+            ) && runtime
+                .store()
+                .get(*node)
+                .unwrap()
+                .layout()
+                .bounds()
+                .height()
+                > 0.0
+        })
+        .collect();
+    assert_eq!(inputs.len(), 9, "本地名称 + SSH 8 个输入框");
+    // inputs[0] 是隐藏本地页残留布局的 local_name；SSH 页 1..=8：
+    // 名称/主机/端口/跳板机/用户/密码/密钥/跳板密码。
+    let ssh_inputs = &inputs[1..];
+    let values = [
+        "local",
+        "127.0.0.1",
+        "",
+        "ops@bastion:2222",
+        "alex",
+        "pw123",
+        "~/.ssh/id_ed25519",
+        "jump-pw",
+    ];
+    for (node, value) in ssh_inputs.iter().zip(values) {
+        let bounds = runtime.store().get(*node).unwrap().layout().bounds();
+        let center = bounds.center();
+        runtime.pointer_down(center.x, center.y);
+        runtime.pointer_up(center.x, center.y);
+        for ch in value.chars() {
+            runtime.key(&ch.to_string(), Some(&ch.to_string()), false, false);
+        }
+        runtime.run_frame(&mut host, 0.016);
+    }
+    let label = find_exact_text_node(runtime.store(), modal, "连接").expect("连接按钮");
+    let button = parent_of(runtime.store(), modal, label).expect("按钮父节点");
+    let bounds = runtime
+        .store()
+        .get(button)
+        .unwrap()
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(bounds.x, bounds.y);
+    runtime.pointer_up(bounds.x, bounds.y);
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+    match rx.try_recv().expect("连接动作") {
+        UiAction::OpenSsh { options } => {
+            assert_eq!(options.host, "127.0.0.1");
+            assert_eq!(options.port, 22);
+            assert_eq!(options.user, "alex");
+            assert_eq!(options.password, "pw123");
+            assert_eq!(options.identity.as_deref(), Some("~/.ssh/id_ed25519"));
+            assert_eq!(options.jump.as_deref(), Some("ops@bastion:2222"));
+            assert_eq!(options.jump_password, "jump-pw");
+        }
+        _ => panic!("预期 OpenSsh 动作"),
+    }
+}
 
 #[test]
 fn dialog_probe_png() {

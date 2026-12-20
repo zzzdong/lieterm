@@ -284,25 +284,10 @@ impl ShellSession {
 
     async fn connect_options(options: ConnectOptions) -> Self {
         let expected = format!("{}@{}:{}", options.user, options.host, options.port);
-        let (event_tx, events) = mpsc::unbounded_channel();
-        let bridge = Bridge::new(event_tx, Wake::new(), 1);
-        let (input, input_rx) = mpsc::unbounded_channel();
         let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
-        ssh::spawn(
-            &tokio::runtime::Handle::current(),
-            options,
-            input_rx,
-            bridge,
-            move |connection| {
-                let _ = conn_tx.send(connection);
-            },
-        );
-        let mut session = Self {
-            input,
-            events,
-            connection: None,
-            output: Vec::new(),
-        };
+        let mut session = Self::start_with(options, move |connection| {
+            let _ = conn_tx.send(connection);
+        });
         let label = session.wait_connected().await;
         assert!(label.contains(&expected), "连接标签不符：{label}");
         if let Ok(Some(connection)) =
@@ -311,6 +296,33 @@ impl ShellSession {
             session.connection = Some(connection);
         }
         session
+    }
+
+    /// 发起连接但不等待结果，供认证阶段需要交互的用例驱动。
+    fn start_options(options: ConnectOptions) -> Self {
+        Self::start_with(options, |_| {})
+    }
+
+    fn start_with(
+        options: ConnectOptions,
+        on_ready: impl FnOnce(Arc<SshConnection>) + Send + 'static,
+    ) -> Self {
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let bridge = Bridge::new(event_tx, Wake::new(), 1);
+        let (input, input_rx) = mpsc::unbounded_channel();
+        ssh::spawn(
+            &tokio::runtime::Handle::current(),
+            options,
+            input_rx,
+            bridge,
+            on_ready,
+        );
+        Self {
+            input,
+            events,
+            connection: None,
+            output: Vec::new(),
+        }
     }
 
     async fn wait_connected(&mut self) -> String {
@@ -431,6 +443,116 @@ where
     }
 }
 
+/// 等待认证阶段输出；`predicate(text, saw_auth_prompt)` 返回 true 即结束。
+async fn wait_prompt_output(
+    session: &mut ShellSession,
+    label: &str,
+    mut predicate: impl FnMut(&str, bool) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut prompted = false;
+    loop {
+        let snapshot = String::from_utf8_lossy(&session.output).into_owned();
+        if predicate(&snapshot, prompted) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "等待 {label} 超时：{snapshot:?}");
+        match tokio::time::timeout(remaining, session.events.recv()).await {
+            Ok(Some(SessionEvent {
+                event: SshEvent::AuthPrompt,
+                ..
+            })) => prompted = true,
+            Ok(Some(SessionEvent {
+                event: SshEvent::Data(bytes),
+                ..
+            })) => session.output.extend_from_slice(&bytes),
+            Ok(Some(SessionEvent {
+                event: SshEvent::Error(err),
+                ..
+            })) => panic!("SSH 错误（{label}）：{err}"),
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("SSH 事件通道提前关闭"),
+            Err(_) => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn podman_ssh_prompts_for_password_in_terminal() {
+    if !it_enabled() {
+        return;
+    }
+    let container = SshdContainer::start("prompt");
+    let key = container.identity_key();
+    let known = container.dir.join("known_hosts");
+    let options = || ConnectOptions {
+        host: "127.0.0.1".to_owned(),
+        port: container.ports[0],
+        user: "tester".to_owned(),
+        password: String::new(),
+        identity: Some(key.to_string_lossy().into_owned()),
+        jump: None,
+        jump_password: String::new(),
+        known_hosts: Some(known.clone()),
+        cols: 90,
+        rows: 24,
+    };
+
+    // 密码为空：不预先发送空密码，先在终端提示，错误一次后重试成功。
+    let mut session = ShellSession::start_options(options());
+    wait_prompt_output(&mut session, "首次密码提示", |text, prompted| {
+        prompted && text.contains("tester@127.0.0.1's password: ")
+    })
+    .await;
+    session.send(b"wrong-password\r");
+    wait_prompt_output(&mut session, "密码重试提示", |text, _| {
+        text.contains("Permission denied, please try again.")
+            && text.matches("tester@127.0.0.1's password: ").count() >= 2
+    })
+    .await;
+    assert!(
+        !String::from_utf8_lossy(&session.output).contains("wrong-password"),
+        "密码不应回显：{:?}",
+        String::from_utf8_lossy(&session.output)
+    );
+    session.send(b"secret\r");
+    let label = session.wait_connected().await;
+    assert!(label.contains("tester@127.0.0.1"), "连接标签不符：{label}");
+    assert!(
+        !String::from_utf8_lossy(&session.output).contains("secret"),
+        "密码不应回显：{:?}",
+        String::from_utf8_lossy(&session.output)
+    );
+    session.send(b"printf 'LIE%s\\n' TERM_PROMPT_OK\r");
+    session.wait_output("LIETERM_PROMPT_OK").await;
+    drop(session);
+
+    // Ctrl+C 取消认证提示。
+    let mut cancel = ShellSession::start_options(options());
+    wait_prompt_output(&mut cancel, "取消前密码提示", |text, prompted| {
+        prompted && text.contains("tester@127.0.0.1's password: ")
+    })
+    .await;
+    cancel.send(b"\x03");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut canceled = false;
+    while !canceled {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "等待认证取消事件超时");
+        if let Ok(Some(SessionEvent {
+            event: SshEvent::Error(err),
+            ..
+        })) = tokio::time::timeout(remaining, cancel.events.recv()).await
+        {
+            assert!(err.contains("认证已取消"), "取消原因不符：{err}");
+            canceled = true;
+        }
+    }
+    drop(cancel);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn podman_ssh_auth_matrix_and_shell_operations() {
     if !it_enabled() {
@@ -452,6 +574,11 @@ async fn podman_ssh_auth_matrix_and_shell_operations() {
     password.wait_output("40 120").await;
 
     let mut second = password.open_channel(80, 24);
+    let channel_label = second.wait_connected().await;
+    assert!(
+        channel_label.contains("tester@127.0.0.1"),
+        "复制 Channel 也应发出 Connected：{channel_label}"
+    );
     second.send(b"printf 'LIE%s\\n' TERM_CHAN2_OK\r");
     second.wait_output("LIETERM_CHAN2_OK").await;
     drop(second);
@@ -475,8 +602,29 @@ async fn podman_ssh_auth_matrix_and_shell_operations() {
     kbd_session.wait_output("LIETERM_KBD_OK").await;
     drop(kbd_session);
 
-    // 4. 空密码账号（PermitEmptyPasswords yes）。
-    let mut empty_session = ShellSession::connect(empty, "emptyuser", "", &no_key, &known).await;
+    // 4. 空密码账号（PermitEmptyPasswords yes）：密码留空先走终端提示，直接回车提交空密码。
+    let mut empty_session = ShellSession::start_options(ConnectOptions {
+        host: "127.0.0.1".to_owned(),
+        port: empty,
+        user: "emptyuser".to_owned(),
+        password: String::new(),
+        identity: Some(no_key.to_string_lossy().into_owned()),
+        jump: None,
+        jump_password: String::new(),
+        known_hosts: Some(known.clone()),
+        cols: 100,
+        rows: 30,
+    });
+    wait_prompt_output(&mut empty_session, "空密码提示", |text, prompted| {
+        prompted && text.contains("emptyuser@127.0.0.1's password: ")
+    })
+    .await;
+    empty_session.send(b"\r");
+    let label = empty_session.wait_connected().await;
+    assert!(
+        label.contains("emptyuser@127.0.0.1"),
+        "连接标签不符：{label}"
+    );
     empty_session.send(b"printf 'LIE%s\\n' TERM_EMPTY_OK\r");
     empty_session.wait_output("LIETERM_EMPTY_OK").await;
     drop(empty_session);
