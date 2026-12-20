@@ -8,6 +8,10 @@
 cargo run --release
 ```
 
+GitHub Actions 会在 push / PR 时运行 Linux 的 `fmt`、`clippy` 与测试；在 Actions 页面
+手动触发 **Windows Release** 工作流可构建 `lieterm-windows-x86_64-<version>.zip`
+（默认取 `Cargo.toml` 版本，可输入版本号覆盖），并附带 `.sha256` 校验文件。
+
 启动即打开「新建连接」对话框：
 
 - **本地终端** 页：下拉框列出本机真实探测到且可执行的 shell（Unix 取 `$SHELL`、`/etc/shells` 与 `PATH`，Windows 探测 PowerShell 7 / Windows PowerShell / Git Bash / 命令提示符）；

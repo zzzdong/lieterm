@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lieterm
+    steps:
+      - name: Checkout lieterm
+        uses: actions/checkout@v4
+        with:
+          path: lieterm
+
+      - name: Checkout weaveui
+        uses: actions/checkout@v4
+        with:
+          repository: zzzdong/weaveui
+          ref: main
+          path: weaveui
+          token: ${{ secrets.WEAVEUI_TOKEN || github.token }}
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-xfixes0-dev \
+            libxcb-shape0-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxcursor-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            lieterm/target
+          key: linux-ci-${{ runner.os }}-${{ hashFiles('lieterm/Cargo.lock') }}
+          restore-keys: |
+            linux-ci-${{ runner.os }}-
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
