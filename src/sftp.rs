@@ -112,8 +112,10 @@ async fn run(
     mut actions: UnboundedReceiver<SftpAction>,
     bridge: &Bridge,
 ) -> Result<()> {
-    let (session, label) = ssh::connect_authenticated(options).await?;
-    let channel = session
+    let auth = ssh::connect_authenticated(options).await?;
+    let label = auth.label.clone();
+    let channel = auth
+        .handle
         .channel_open_session()
         .await
         .context("打开 SFTP 通道失败")?;
@@ -265,7 +267,8 @@ async fn run(
     }
 
     let _ = sftp.close().await;
-    let _ = session
+    let _ = auth
+        .handle
         .disconnect(Disconnect::ByApplication, "lieterm sftp close", "zh")
         .await;
     Ok(())

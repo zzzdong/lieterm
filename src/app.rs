@@ -22,14 +22,6 @@ use crate::{
     ui::{Root, UiNotice},
 };
 
-/// 本地 shell 选项：(显示名, 命令)。
-pub const SHELLS: &[(&str, &str)] = &[
-    ("PowerShell 7", "pwsh.exe"),
-    ("Windows PowerShell", "powershell.exe"),
-    ("Git Bash", r"C:\Program Files\Git\bin\bash.exe"),
-    ("命令提示符", "cmd.exe"),
-];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiEvent {
     Input(Vec<u8>),
@@ -62,6 +54,18 @@ pub enum SshEvent {
     ZmodemRequest {
         upload: bool,
     },
+    /// ZMODEM 传输开始：文件名、方向（true=下载）。
+    ZmodemTransferStarted {
+        name: String,
+        download: bool,
+    },
+    /// ZMODEM 传输进度：已传字节数、总字节数（None 表示未知）。
+    ZmodemTransferProgress {
+        transferred: u64,
+        total: Option<u64>,
+    },
+    /// ZMODEM 传输结束（成功或取消）。
+    ZmodemTransferFinished,
     /// ZMODEM 结束提示。
     ZmodemNotice(String),
 }
@@ -71,6 +75,8 @@ pub enum UiAction {
     OpenLocal {
         shell: String,
     },
+    /// 欢迎页：新建本地会话（使用默认 shell）。
+    NewLocalConnection,
     /// 新建 SSH 标签（由应用层分配 session id）。
     OpenSsh {
         options: ConnectOptions,
@@ -81,13 +87,17 @@ pub enum UiAction {
     Disconnect(SessionId),
     /// 切换活动标签。
     Select(SessionId),
+    /// 关闭指定标签。
+    CloseTab(SessionId),
     /// 复制 SSH 会话配置并新建标签（重新建 TCP 连接）。
     Duplicate(SessionId),
     /// 在同一 SSH 连接上开一个新 shell channel。
     DuplicateChannel(SessionId),
-    /// 关闭窗口。
-    Quit,
-    /// 打开 SFTP 侧边栏（独立 SSH 连接）。
+    /// 应用主题切换（UI 状态由 `Root` 持有，这里只负责设置运行时主题）。
+    SetTheme {
+        dark: bool,
+    },
+    /// 打开 SFTP 侧栏（独立 SSH 连接）。
     SftpOpen {
         options: AuthOptions,
     },
@@ -293,6 +303,7 @@ impl LietermApp {
             input: Arc::new(Mutex::new(None)),
             screen: Screen::Connecting,
             connection: None,
+            error: None,
         };
         if let Ok(mut shared) = self.shared.lock() {
             shared.sessions.push(session);
@@ -481,6 +492,23 @@ impl LietermApp {
     }
 }
 
+/// 把输出写进终端解析器，并把 DA / 颜色 / 文本区尺寸等查询应答写回会话 PTY。
+fn write_terminal_output(target: &Session, bytes: &[u8]) {
+    let replies = target
+        .terminal
+        .lock()
+        .map(|mut terminal| terminal.advance(bytes))
+        .unwrap_or_default();
+    if replies.is_empty() {
+        return;
+    }
+    if let Ok(slot) = target.input.lock()
+        && let Some(sender) = slot.as_ref()
+    {
+        let _ = sender.send(UiEvent::Input(replies));
+    }
+}
+
 impl AppHandler for LietermApp {
     fn build_ui(&mut self, ctx: &mut WindowContext<'_>) {
         ctx.runtime
@@ -488,11 +516,16 @@ impl AppHandler for LietermApp {
             .set_theme(weaveui::widget::UiTheme::light());
         let mut root = Root::new(Arc::clone(&self.shared), self.actions_tx.clone());
         if let Ok(shell) = std::env::var("LIETERM_LOCAL") {
-            for (index, (name, _)) in SHELLS.iter().enumerate() {
-                if name.eq_ignore_ascii_case(&shell) {
-                    root.set_shell(index);
-                    break;
-                }
+            let shell = shell.trim();
+            let index = local::detect_shells().iter().position(|option| {
+                option.name.eq_ignore_ascii_case(shell)
+                    || option.command.eq_ignore_ascii_case(shell)
+                    || PathBuf::from(&option.command)
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(shell))
+            });
+            if let Some(index) = index {
+                root.set_shell(index);
             }
         }
         let handle = ctx.runtime.mount(root);
@@ -539,6 +572,18 @@ impl AppHandler for LietermApp {
                     };
                     self.start_local(id, shell);
                 }
+                UiAction::NewLocalConnection => {
+                    let shell = local::default_shell();
+                    let Some(id) = self.new_session(
+                        SessionKind::Local {
+                            shell: shell.clone(),
+                        },
+                        shell.clone(),
+                    ) else {
+                        continue;
+                    };
+                    self.start_local(id, shell);
+                }
                 UiAction::OpenSsh { options } => {
                     let title = format!("{}@{}:{}", options.user, options.host, options.port);
                     let payload = options.clone();
@@ -558,7 +603,7 @@ impl AppHandler for LietermApp {
                             shared.sessions.iter_mut().find(|item| item.id == session)
                         && let Ok(mut terminal) = target.terminal.lock()
                     {
-                        terminal.advance(b"\x1b[2J\x1b[H");
+                        let _ = terminal.advance(b"\x1b[2J\x1b[H");
                     }
                     self.mark_term_dirty(session);
                 }
@@ -566,10 +611,6 @@ impl AppHandler for LietermApp {
                 UiAction::Select(session) => self.select_session(session),
                 UiAction::Duplicate(session) => self.duplicate_session(session),
                 UiAction::DuplicateChannel(session) => self.duplicate_channel(session),
-                UiAction::Quit => {
-                    ctx.opener.close(ctx.id);
-                    return;
-                }
                 UiAction::SftpOpen { options } => {
                     let (actions, rx) = unbounded_channel();
                     let bridge = sftp::Bridge::new(self.sftp_events_tx.clone(), self.wake.clone());
@@ -586,6 +627,18 @@ impl AppHandler for LietermApp {
                         let _ = actions.send(SftpAction::Close);
                     }
                 }
+                UiAction::CloseTab(session) => {
+                    self.close_session(session);
+                }
+                UiAction::SetTheme { dark } => {
+                    let theme = if dark {
+                        weaveui::widget::UiTheme::dark()
+                    } else {
+                        weaveui::widget::UiTheme::light()
+                    };
+                    ctx.runtime.ui_mut().set_theme(theme);
+                    self.notify_ui(UiNotice::Theme(dark));
+                }
             }
         }
 
@@ -598,6 +651,7 @@ impl AppHandler for LietermApp {
                         if let Some(target) = shared.session_mut(session) {
                             target.screen = Screen::Session;
                             target.title = label;
+                            target.error = None;
                         }
                         if active {
                             shared.term_dirty = true;
@@ -613,9 +667,7 @@ impl AppHandler for LietermApp {
                     if let Ok(mut shared) = self.shared.lock()
                         && let Some(target) = shared.session_mut(session)
                     {
-                        if let Ok(mut terminal) = target.terminal.lock() {
-                            terminal.advance(&bytes);
-                        }
+                        write_terminal_output(target, &bytes);
                         if shared.active == Some(session) {
                             shared.term_dirty = true;
                         }
@@ -626,7 +678,13 @@ impl AppHandler for LietermApp {
                         && let Some(target) = shared.session_mut(session)
                     {
                         target.screen = Screen::Failed;
-                        target.title = message;
+                        target.title = match &target.kind {
+                            SessionKind::Local { shell } => format!("本地 {shell}"),
+                            SessionKind::Ssh { options } => {
+                                format!("{}@{}:{}", options.user, options.host, options.port)
+                            }
+                        };
+                        target.error = Some(message);
                     }
                     self.notify_ui(UiNotice::Sessions);
                 }
@@ -634,8 +692,11 @@ impl AppHandler for LietermApp {
                     if let Ok(mut shared) = self.shared.lock()
                         && let Some(target) = shared.session_mut(session)
                     {
-                        target.screen = Screen::Idle;
-                        target.title.push_str("  (连接已关闭)");
+                        // 启动失败（例如找不到 shell）后紧接着的 Closed 不覆盖失败状态。
+                        if target.screen != Screen::Failed {
+                            target.screen = Screen::Idle;
+                            target.title.push_str("  (连接已关闭)");
+                        }
                         // 连接句柄随会话失效：不再允许从这条会话复制 channel。
                         target.connection = None;
                     }
@@ -666,7 +727,7 @@ impl AppHandler for LietermApp {
                             shared.sessions.iter_mut().find(|item| item.id == session)
                     {
                         if let Ok(mut terminal) = target.terminal.lock() {
-                            terminal.advance(
+                            let _ = terminal.advance(
                                 format!("\r\n\x1b[36m[lieterm] {message}\x1b[0m\r\n").as_bytes(),
                             );
                         }
@@ -674,6 +735,40 @@ impl AppHandler for LietermApp {
                             shared.term_dirty = true;
                         }
                     }
+                }
+                SshEvent::ZmodemTransferStarted { name, download } => {
+                    if let Ok(mut shared) = self.shared.lock() {
+                        shared.zmodem_transfer = Some(crate::session::ZmodemTransferInfo {
+                            name,
+                            download,
+                            transferred: 0,
+                            total: None,
+                        });
+                        if shared.active == Some(session) {
+                            shared.term_dirty = true;
+                        }
+                    }
+                    self.notify_ui(UiNotice::Sessions);
+                }
+                SshEvent::ZmodemTransferProgress { transferred, total } => {
+                    if let Ok(mut shared) = self.shared.lock() {
+                        if let Some(ref mut transfer) = shared.zmodem_transfer {
+                            transfer.transferred = transferred;
+                            transfer.total = total;
+                        }
+                        if shared.active == Some(session) {
+                            shared.term_dirty = true;
+                        }
+                    }
+                }
+                SshEvent::ZmodemTransferFinished => {
+                    if let Ok(mut shared) = self.shared.lock() {
+                        shared.zmodem_transfer = None;
+                        if shared.active == Some(session) {
+                            shared.term_dirty = true;
+                        }
+                    }
+                    self.notify_ui(UiNotice::Sessions);
                 }
             }
         }
@@ -721,7 +816,13 @@ impl AppHandler for LietermApp {
         };
         if title != self.last_title {
             self.last_title = title.clone();
-            ctx.set_title(&format!("{title} — lieterm"));
+            // 终端默认标题就是应用名，避免出现 “lieterm — lieterm” 这种重复。
+            let window_title = if title == "lieterm" {
+                "lieterm".to_owned()
+            } else {
+                format!("{title} — lieterm")
+            };
+            ctx.set_title(&window_title);
         }
 
         if self.focus_pending {

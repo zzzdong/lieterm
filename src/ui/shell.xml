@@ -1,34 +1,58 @@
+<!--
+  壳布局：按功能分区，从上到下：
+  1. app_header：品牌标题（左）+ 应用级操作（主题、设置、关于，右）
+  2. toolbar：核心终端操作（新建 / 断开 / 清屏 / 侧栏 / SFTP / 复制会话）
+  3. body：主内容区，子节点由 build() 追加（侧栏、主区域）
+  4. command_bar：快捷命令输入
+  5. status_bar：会话标题 / 网格尺寸 / 连接标签
+-->
 <Column id="root" fill="viewport" gap="0">
-  <MenuBar id="menu"/>
-  <Row id="toolbar" height="34" align="center" padding="0 8" gap="2"
-       bg="@bg-color-secondarycontainer"
-       border="0 0 1 0" border-color="@border-level-2-color">
-    <Button id="new_conn" variant="icon" icon="plus" tooltip="新建连接"
-            on-click="NewConnection"/>
-    <Div width="1" height="18" margin="4 0" bg="@border-level-2-color"/>
-    <Button id="disconnect" variant="icon" icon="poweroff" tooltip="断开"
-            on-click="Disconnect"/>
-    <Button id="clear" variant="icon" icon="clear" tooltip="清屏"
-            on-click="ClearTerminal"/>
-    <Div width="1" height="18" margin="4 0" bg="@border-level-2-color"/>
-    <Button id="sidebar" variant="icon" icon="menu" tooltip="显示 / 隐藏侧栏"
-            on-click="ToggleSidebar"/>
-    <Button id="sftp" variant="icon" icon="folder" tooltip="打开 / 关闭 SFTP"
-            on-click="ToggleSftp"/>
+  <Row id="app_header" height="40" align="center" justify="space-between" padding="0 12"
+       bg="@bg-color-container" border="0 0 1 0" border-color="@border-level-2-color">
+    <Row align="center" gap="8">
+      <Text id="app_title" text="lieterm" font="@font-body-medium" color="@text-color-primary"/>
+      <Text id="app_version" text="v0.1" font="@font-body-small" color="@text-color-secondary"/>
+    </Row>
+    <Row align="center" gap="4">
+      <Button id="btn_theme" variant="icon" icon="moon" tooltip="切换深色 / 浅色主题"
+              on-click="ToggleTheme"/>
+      <Button id="btn_settings" variant="icon" icon="setting" tooltip="设置" on-click="OpenSettings"/>
+      <Button id="btn_about" variant="icon" icon="info-circle" tooltip="关于" on-click="ShowAbout"/>
+    </Row>
   </Row>
+
+  <Row id="toolbar" height="36" align="center" padding="0 10" gap="4"
+       bg="@bg-color-secondarycontainer" border="0 0 1 0" border-color="@border-level-2-color">
+    <Button id="new_conn" variant="icon" icon="plus" tooltip="新建连接（Ctrl+N）"
+            on-click="NewConnection"/>
+    <Div width="1" height="20" margin="0 4" bg="@border-level-2-color"/>
+    <Button id="disconnect" variant="icon" icon="poweroff" tooltip="断开连接"
+            on-click="Disconnect"/>
+    <Button id="clear" variant="icon" icon="clear" tooltip="清屏" on-click="ClearTerminal"/>
+    <Div width="1" height="20" margin="0 4" bg="@border-level-2-color"/>
+    <Button id="sidebar" variant="icon" icon="menu" tooltip="显示 / 隐藏会话侧栏"
+            on-click="ToggleSidebar"/>
+    <Button id="sftp" variant="icon" icon="folder" tooltip="SFTP 文件传输"
+            on-click="ToggleSftp"/>
+    <Div width="1" height="20" margin="0 4" bg="@border-level-2-color"/>
+    <Button id="duplicate" variant="icon" icon="copy" tooltip="复制会话"
+            on-click="DuplicateSession"/>
+    <Button id="duplicate_channel" variant="icon" icon="swap" tooltip="复制 Channel（复用连接）"
+            on-click="DuplicateChannel"/>
+  </Row>
+
   <Row id="body" grow="1" align="stretch"/>
   <Row id="command_bar" height="38" align="center" padding="4 8" gap="6"
-       bg="@bg-color-container"
-       border="1 0 0 0" border-color="@border-level-2-color">
-    <Input id="command" placeholder="快捷命令（回车或点发送）" width="320"
-           on-change="EditCommand"/>
+       bg="@bg-color-container" border="1 0 0 0" border-color="@border-level-2-color">
+    <Input id="command" placeholder="快捷命令（回车或点发送）" width="320" on-change="EditCommand"/>
     <Button id="send" label="发送" on-click="SendCommand"/>
     <Button id="macro_clear" label="清屏" variant="text" on-click="MacroClear"/>
     <Button id="macro_date" label="日期" variant="text" on-click="MacroDate"/>
     <Button id="macro_help" label="帮助" variant="text" on-click="MacroHelp"/>
   </Row>
-  <Column id="status_bar" height="26" padding="5 8 0 8"
-          bg="@bg-color-secondarycontainer">
-    <Text id="status"/>
-  </Column>
+
+  <Row id="status_bar" height="24" align="center" padding="0 8"
+       bg="@bg-color-secondarycontainer" border="1 0 0 0" border-color="@border-level-2-color">
+    <Text id="status" font="@font-body-small"/>
+  </Row>
 </Column>

@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use weaveui::dom::{
-    Element, EventFlow, FlexDirection, FontSpec, ImageData, ImageFit, ImageQuality, NodeData,
-    PointerButton, PositionType, RawCommand, UiEvent, UiEventKind, WidgetId,
+    Display, Element, EventFlow, FlexDirection, FontSpec, ImageData, ImageFit, ImageQuality,
+    NodeData, PointerButton, PositionType, RawCommand, UiEvent, UiEventKind, WidgetId,
 };
 use weaveui::geom::{Color, Edges, Size};
 use weaveui::markup::{self, CustomWidget};
@@ -55,6 +55,7 @@ fn capture_data(ime: bool) -> NodeData {
 pub struct TerminalView {
     shared: Arc<Mutex<Shared>>,
     attrs: Vec<(String, String)>,
+    root: Element,
     image: Element,
     capture: Element,
     /// 终端右键菜单：只有「复制」一项，无选区时禁用。
@@ -64,6 +65,7 @@ pub struct TerminalView {
     last_cols: usize,
     last_rows: usize,
     last_ime: bool,
+    visible: bool,
     cursor_visible: bool,
     /// 正在拖选：按下后在捕获面上移动，抬起结束。
     dragging: bool,
@@ -77,6 +79,7 @@ impl TerminalView {
         Self {
             shared,
             attrs,
+            root: Element::default(),
             image: Element::default(),
             capture: Element::default(),
             menu: None,
@@ -85,6 +88,7 @@ impl TerminalView {
             last_cols: 0,
             last_rows: 0,
             last_ime: false,
+            visible: true,
             cursor_visible: true,
             dragging: false,
             pending_draw: false,
@@ -156,6 +160,7 @@ impl Component for TerminalView {
             layout.flex_grow = 1.0;
         });
         markup::apply_attrs(cx, root, &self.attrs);
+        self.root = root;
 
         let placeholder = ImageData::new(1, 1, vec![0, 0, 0, 0]).expect("1×1 透明占位合法");
         self.image = cx.create_child(
@@ -347,7 +352,22 @@ impl Component for TerminalView {
             self.last_ime = ime;
             cx.set_data(self.capture, capture_data(ime));
         }
-        if screen != Screen::Session {
+        // 连接中 / 失败时不显示空白画布，由外壳的空态区接管这块空间。
+        let visible = screen == Screen::Session;
+        if visible != self.visible {
+            self.visible = visible;
+            cx.edit_layout(self.root, |layout| {
+                layout.display = if visible {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+            });
+            if visible {
+                self.pending_draw = true;
+            }
+        }
+        if !visible {
             self.pending_draw = false;
             return;
         }
@@ -391,7 +411,9 @@ impl Component for TerminalView {
             .map(|terminal| {
                 let cell = terminal.cell_width().max(1.0);
                 // 向下取整：保证最后一列完整落在矩形内。
-                let cols = (size.width.max(1.0) / cell).floor().clamp(TERM_MIN_COLS, TERM_MAX_COLS) as usize;
+                let cols = (size.width.max(1.0) / cell)
+                    .floor()
+                    .clamp(TERM_MIN_COLS, TERM_MAX_COLS) as usize;
                 let rows = (size.height / terminal.cell_height())
                     .floor()
                     .clamp(TERM_MIN_ROWS, TERM_MAX_ROWS) as usize;

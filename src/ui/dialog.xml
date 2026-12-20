@@ -1,4 +1,4 @@
-<Column id="dialog" width="560" padding="16" gap="12"
+<Column id="dialog" width="560" padding="12 16" gap="8"
         bg="@bg-color-container"
         border="1" border-color="@border-level-1-color" radius="6"
         shadow="@shadow-3">
@@ -27,6 +27,8 @@
           <Input id="ssh_host" width="180" on-change="SetHost"/>
           <Row justify="end"><Text text="端口" color="@text-color-secondary"/></Row>
           <Input id="ssh_port" width="180" on-change="SetPort"/>
+          <Row justify="end"><Text text="跳板机" color="@text-color-secondary"/></Row>
+          <Input id="ssh_jump" width="180" placeholder="可选，user@host:port" on-change="SetJump"/>
           <Text text="端口默认 22" span="2" color="@text-color-secondary"/>
         </Grid>
       </Column>
@@ -39,6 +41,9 @@
           <Input id="ssh_password" width="180" secure="true" on-change="SetPassword"/>
           <Row justify="end"><Text text="密钥" color="@text-color-secondary"/></Row>
           <Input id="ssh_identity" width="180" on-change="SetIdentity"/>
+          <Row justify="end"><Text text="跳板密码" color="@text-color-secondary"/></Row>
+          <Input id="ssh_jump_password" width="180" secure="true" placeholder="可选，默认同密码"
+                 on-change="SetJumpPassword"/>
         </Grid>
       </Column>
       <Text id="ssh_summary" span="2" margin="0 0 0 64"
@@ -49,7 +54,7 @@
     <Row justify="end"><Text text="文件夹" color="@text-color-secondary"/></Row>
     <Select id="folder" width="430" on-change="PickFolder"/>
   </Grid>
-  <Text id="error" color="#d54949" text-align="center" display="none"/>
+  <Text id="error" text-align="center" display="none"/>
   <Divider/>
   <Row id="dialog_actions" justify="end" width="526" gap="8">
     <Button id="cancel" label="取消" variant="text" on-click="DismissDialog"/>

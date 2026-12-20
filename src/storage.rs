@@ -17,6 +17,8 @@ pub struct SavedSession {
     pub port: u16,
     pub user: String,
     pub identity: String,
+    /// 跳板机（ProxyJump），如 `ops@bastion:22` 或逗号分隔的多跳链。
+    pub jump: String,
 }
 
 fn config_dir() -> PathBuf {
@@ -84,6 +86,10 @@ pub fn load_saved_sessions() -> Vec<SavedSession> {
                 port: fields[3].parse().unwrap_or(22),
                 user: unescape_field(fields[4]),
                 identity: unescape_field(fields[5]),
+                jump: fields
+                    .get(7)
+                    .map(|field| unescape_field(field))
+                    .unwrap_or_default(),
             })
         })
         .collect()
@@ -143,6 +149,8 @@ pub fn save_saved_sessions(sessions: &[SavedSession]) -> std::io::Result<()> {
         text.push_str(&escape_field(&session.identity));
         text.push('\t');
         text.push_str(&escape_field(&session.folder));
+        text.push('\t');
+        text.push_str(&escape_field(&session.jump));
         text.push('\n');
     }
     fs::write(path, text)

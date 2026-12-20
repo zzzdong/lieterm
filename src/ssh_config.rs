@@ -2,7 +2,7 @@
 //!
 //! 只做 PuTTY 用户最常见的那一档：`Host` 支持 `*` / `?` 通配与 `!` 否定，
 //! 取第一个匹配块的有效值（与 OpenSSH "first obtained value wins" 一致）；
-//! 不支持 `Include` / `Match` / `ProxyJump`。
+//! 支持 `ProxyJump`；不支持 `Include` / `Match`。
 
 use std::path::PathBuf;
 
@@ -13,6 +13,8 @@ pub struct Resolved {
     pub port: Option<u16>,
     pub user: Option<String>,
     pub identity: Option<PathBuf>,
+    /// `ProxyJump` 原始值（`[user@]host[:port]`，可逗号分隔）；`none` 表示显式禁用。
+    pub proxy_jump: Option<String>,
 }
 
 /// 默认的 `~/.ssh/config` 路径。
@@ -67,6 +69,9 @@ pub fn resolve_from(text: &str, alias: &str) -> Resolved {
                 out.identity = values
                     .first()
                     .map(|value| PathBuf::from(expand_home(value)));
+            }
+            "proxyjump" if matched && out.proxy_jump.is_none() => {
+                out.proxy_jump = values.first().map(|value| (*value).to_owned());
             }
             _ => {}
         }
@@ -177,6 +182,29 @@ Host *
         let resolved = resolve_from(CONFIG, "random-host");
         assert_eq!(resolved.hostname, None);
         assert_eq!(resolved.user.as_deref(), Some("fallback"));
+    }
+
+    #[test]
+    fn proxy_jump_is_resolved_and_first_value_wins() {
+        let config = r#"
+Host db
+    HostName 10.0.0.20
+    ProxyJump ops@bastion:2222
+    ProxyJump ignored:22
+
+Host bastion
+    HostName 10.0.0.1
+    Port 2200
+    User ops
+    IdentityFile ~/.ssh/bastion_key
+"#;
+        let resolved = resolve_from(config, "db");
+        assert_eq!(resolved.proxy_jump.as_deref(), Some("ops@bastion:2222"));
+        let bastion = resolve_from(config, "bastion");
+        assert_eq!(bastion.hostname.as_deref(), Some("10.0.0.1"));
+        assert_eq!(bastion.port, Some(2200));
+        assert_eq!(bastion.user.as_deref(), Some("ops"));
+        assert!(bastion.identity.is_some());
     }
 
     #[test]

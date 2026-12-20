@@ -1,0 +1,13 @@
+Port 2223
+ListenAddress 0.0.0.0
+HostKey /etc/ssh/testkeys/host_ed25519
+HostKey /etc/ssh/testkeys/host_rsa
+HostKey /etc/ssh/testkeys/host_ecdsa
+PasswordAuthentication no
+KbdInteractiveAuthentication yes
+PubkeyAuthentication no
+UsePAM yes
+PermitRootLogin no
+AllowUsers kbduser
+PidFile /run/sshd-kbd.pid
+Subsystem sftp internal-sftp

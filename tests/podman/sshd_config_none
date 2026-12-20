@@ -1,0 +1,14 @@
+Port 2224
+ListenAddress 0.0.0.0
+HostKey /etc/ssh/testkeys/host_ed25519
+HostKey /etc/ssh/testkeys/host_rsa
+HostKey /etc/ssh/testkeys/host_ecdsa
+PasswordAuthentication yes
+PermitEmptyPasswords yes
+KbdInteractiveAuthentication no
+PubkeyAuthentication no
+UsePAM no
+PermitRootLogin no
+AllowUsers emptyuser
+PidFile /run/sshd-none.pid
+Subsystem sftp internal-sftp

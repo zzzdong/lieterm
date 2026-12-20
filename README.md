@@ -10,12 +10,13 @@ cargo run --release
 
 启动即打开「新建连接」对话框：
 
-- **本地终端** 页：下拉框选择 PowerShell 7 / Windows PowerShell / Git Bash / 命令提示符；
-- **SSH** 页：主机、端口、用户、密码、密钥（可留空）。
+- **本地终端** 页：下拉框列出本机真实探测到且可执行的 shell（Unix 取 `$SHELL`、`/etc/shells` 与 `PATH`，Windows 探测 PowerShell 7 / Windows PowerShell / Git Bash / 命令提示符）；
+- **SSH** 页：主机、端口、用户、密码、密钥（可留空），以及可选的跳板机（`user@host:port`，逗号分隔多跳）与跳板密码（留空则沿用目标密码）。
 
-点「连接」后对话框关闭、进入终端。顶部的「文件 / 会话 / 帮助」菜单栏可以随时
-「新建连接」「清屏」「断开」或打开 **SFTP 侧边栏**；窗口尺寸变化会自动同步远端 PTY；
-滚轮查看回滚；键盘事件按 xterm 控制序列编码后发往远端。
+点「连接」后对话框关闭、进入终端。顶部标题栏右侧可切换主题 / 打开设置与关于，
+工具栏提供「新建连接」「断开」「清屏」「侧栏」「SFTP」「复制会话」快捷入口；
+窗口尺寸变化会自动同步远端 PTY；滚轮查看回滚；键盘事件按 xterm 控制序列编码后发往远端。
+无会话时显示欢迎页，提供 SSH、本地终端、SFTP 与已保存会话的快捷卡片。
 
 ### 字体配置
 
@@ -27,7 +28,7 @@ cargo run --release
 
 ### SFTP 文件管理
 
-「会话 > SFTP 侧边栏」打开左侧目录面板（终端区域自动缩窄，关闭后恢复）：
+工具栏的「SFTP」按钮（或欢迎页的「SFTP 文件」卡片）打开左侧 SFTP 页（终端区域自动缩窄，关闭后恢复）：
 
 - 只展示服务器端目录树：根为当前远端路径，展开目录才按需拉取子项；
 - 工具栏四个图标：上一层 / 上传文件 / 上传文件夹 / 下载，均使用系统原生文件选择框；
@@ -68,9 +69,12 @@ cargo run --release
 - **认证顺序**：指定私钥（或 `~/.ssh/config` 的 `IdentityFile`，再回退
   `~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`）→ 密码 → 键盘交互（密码回填）。
   加密私钥会用密码字段尝试解锁一次。
-- **SSH 配置**：`~/.ssh/config` 的 `HostName` / `Port` / `User` / `IdentityFile` 作为
-  对话框输入的兜底（支持 `*` / `?` 与 `!` 否定，首个匹配值生效）；
+- **SSH 配置**：`~/.ssh/config` 的 `HostName` / `Port` / `User` / `IdentityFile` /
+  `ProxyJump` 作为兜底（支持 `*` / `?` 与 `!` 否定，首个匹配值生效）；
   `LIETERM_SSH_CONFIG` 可覆盖路径。IP 直连不走别名配置。
+- **跳板机 / 堡垒机**：通过 `direct-tcpip` 转发到目标，支持 `[user@]host[:port]` 与
+  逗号分隔的多跳链；每一跳独立记录主机密钥到 `known_hosts`。跳板机用户 / 端口 / 密钥
+  可由 `~/.ssh/config` 的对应 Host 别名补齐，跳板密码留空时复用目标密码。
 - **超时/保活**：连接 15 s 超时；keepalive 20 s × 3。
 - 连接失败原因显示在重新打开的连接对话框里（红字）。
 
@@ -94,11 +98,11 @@ cargo run --release
 ## 布局（SecureCRT / VSCode 风格）
 
 ```text
-菜单栏（文件/会话/帮助）
-工具栏（新建连接 · 断开 · 清屏 · 侧栏 · SFTP）
-工作区 ─ 左侧栏 260px（保存的连接 | SFTP，可折叠）│ 终端（会话标签条 + 画面）
+标题栏（lieterm v0.1 · 主题 / 设置 / 关于）
+工具栏（新建连接 · 断开 · 清屏 · 侧栏 · SFTP · 复制会话 / 复制 Channel）
+工作区 ─ 左侧栏 260px（保存的连接 | SFTP，可折叠）│ 主区域（会话标签条 + 终端画面 / 连接空态 / 欢迎页）
 快捷命令行（输入框 · 发送 · 清屏/日期/帮助宏）
-状态栏（标题 · 列×行 · 连接标签）
+状态栏（终端标题 · 列×行 · 会话短标签，单行截断）
 ```
 
 - 整体使用 `UiTheme::light()` 浅色主题；终端画布本身仍是深色 ANSI 配色。
@@ -144,9 +148,21 @@ cargo run --release
 - `LIETERM_TRACE=1` 的日志输出 `sessions` / `history` / `image_kb` / `render`，用于定位内存与帧时间。
 - 尚未做脏行渲染：终端持续输出时仍会每帧重建整屏 Scene 与像素缓冲。
 
+## 集成测试（Podman 真实 sshd）
+
+默认 `cargo test` 会跳过容器相关用例。本机有 Podman 时可用真实 OpenSSH 服务端验证连接与操作：
+
+```bash
+LIETERM_PODMAN_IT=1 cargo test podman_ -- --nocapture --test-threads=1
+```
+
+- 镜像默认使用 `localhost/lieterm-sshd-test:latest`，不存在时会按 `tests/podman/Containerfile` 构建；可用 `LIETERM_PODMAN_IMAGE` 指定其他镜像。
+- 容器内启动三个 sshd：`2222`（密码 / 公钥）、`2223`（仅 keyboard-interactive）、`2224`（空密码），账号与密钥在镜像构建时生成。
+- 覆盖：密码 / 公钥 / keyboard-interactive / 空密码认证、shell 命令与 PTY resize、同一连接复制 Channel、`known_hosts` TOFU 记录，SFTP 上传 / 列表刷新 / 下载 / 重命名，以及经跳板机容器转发到私有网络目标的 shell 与 SFTP 操作。
+
 ## 当前限制
 
-- 尚未接入 Pageant / ssh-agent、证书认证、`ProxyJump` 与 `~/.ssh/config` 的 `Include` / `Match`。
+- 尚未接入 Pageant / ssh-agent、证书认证与 `~/.ssh/config` 的 `Include` / `Match`。
 - SFTP 支持树浏览、多文件与整目录递归上传 / 下载；无进度条与断点续传。
 - ZMODEM 单文件上限 4GB，未接入断点续传 / 崩溃恢复。
 - `known_hosts` 只核对明文 hostname；`|1|` hashed hostname 条目按"未知"处理，不会误报不匹配（也不会被复用）。

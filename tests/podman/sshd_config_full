@@ -1,0 +1,13 @@
+Port 2222
+ListenAddress 0.0.0.0
+HostKey /etc/ssh/testkeys/host_ed25519
+HostKey /etc/ssh/testkeys/host_rsa
+HostKey /etc/ssh/testkeys/host_ecdsa
+PasswordAuthentication yes
+KbdInteractiveAuthentication yes
+PubkeyAuthentication yes
+UsePAM yes
+PermitRootLogin no
+AllowUsers tester keyuser
+PidFile /run/sshd-full.pid
+Subsystem sftp internal-sftp

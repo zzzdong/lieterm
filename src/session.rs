@@ -48,6 +48,8 @@ pub struct Session {
     ///
     /// 连接随会话最后一个引用释放，不需要按主机名迁移"连接归属"。
     pub connection: Option<Arc<SshConnection>>,
+    /// 最近一次连接失败的原因（成功连接时清空）；与短标题分开，避免长错误污染状态栏。
+    pub error: Option<String>,
 }
 
 /// 远端目录项（UI 与 SFTP 任务之间的值类型）。
@@ -99,6 +101,18 @@ pub struct Shared {
     pub active: Option<SessionId>,
     /// 下一个会话 id（单调递增，关闭后不复用）。
     pub next_session_id: SessionId,
+    /// 进行中的 ZMODEM 传输（有值时在状态栏显示进度）。
+    pub zmodem_transfer: Option<ZmodemTransferInfo>,
+}
+
+/// 进行中的 ZMODEM 传输信息。
+#[derive(Clone, Debug)]
+pub struct ZmodemTransferInfo {
+    pub name: String,
+    /// true = 下载（远端 → 本地），false = 上传（本地 → 远端）。
+    pub download: bool,
+    pub transferred: u64,
+    pub total: Option<u64>,
 }
 
 impl Shared {
@@ -116,11 +130,23 @@ impl Shared {
             .map_or(Screen::Idle, |session| session.screen)
     }
 
-    /// 状态栏里的连接标签：活动会话的标题，没有会话时为空串。
+    /// 状态栏里的连接标签：活动会话的短标题，失败 / 连接中显示固定短语。
     #[must_use]
     pub fn status_label(&self) -> &str {
         self.active_session()
-            .map_or("", |session| session.title.as_str())
+            .map_or("", |session| match session.screen {
+                Screen::Connecting => "正在连接…",
+                Screen::Failed => "连接失败",
+                Screen::Session | Screen::Idle => session.title.as_str(),
+            })
+    }
+
+    /// 活动会话最近一次连接失败的原因；没有错误时为空串。
+    #[must_use]
+    pub fn active_error(&self) -> &str {
+        self.active_session()
+            .and_then(|session| session.error.as_deref())
+            .unwrap_or("")
     }
 
     /// 按 id 找会话（可变），没有时返回 `None`。
@@ -143,6 +169,7 @@ impl Default for Shared {
             sessions: Vec::new(),
             active: None,
             next_session_id: 1,
+            zmodem_transfer: None,
         }
     }
 }

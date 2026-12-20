@@ -10,16 +10,16 @@ mod sidebar;
 mod terminal_surface;
 
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
 use weaveui::dom::{
-    AlignItems, Display, Element, FlexDirection, FontSpec, JustifyContent, NodeData, RawCommand,
-    WidgetId,
+    AlignItems, Cursor, Display, Element, FlexDirection, FontSpec, Icon, JustifyContent, Length,
+    NodeData, PointerEvents, RawCommand, TextAlign, WidgetId,
 };
-use weaveui::markup::{Built, CustomWidget};
+use weaveui::geom::{Corners, Edges, Size};
+use weaveui::markup::Built;
 use weaveui::widget::{
-    Component, Ctx, Mailbox, MenuBar, MenuBarAction, MenuItemAction, Shade, Text, TextToken,
+    BgToken, BorderToken, Component, Ctx, Mailbox, MenuItemAction, Shade, Text, TextToken,
     TreeAction,
 };
 
@@ -30,18 +30,10 @@ use sftp_panel::SftpUi;
 use sidebar::{SidebarUi, show_sidebar_page};
 use terminal_surface::TerminalSurface;
 
-const MENUBAR_HEIGHT: f64 = 28.0;
-
 const TERMINAL_XML: &str = include_str!("ui/terminal.xml");
 const SHELL_XML: &str = include_str!("ui/shell.xml");
 const SIDEBAR_XML: &str = include_str!("ui/sidebar.xml");
 const DIALOG_XML: &str = include_str!("ui/dialog.xml");
-
-const MENUS: &[(&str, &[&str])] = &[
-    ("文件", &["新建连接", "退出"]),
-    ("会话", &["清屏", "断开", "SFTP 侧边栏"]),
-    ("帮助", &["关于"]),
-];
 
 /// 宿主在帧边界把 `Shared` 的变化直接报告给 `Root` 的消息。
 ///
@@ -57,6 +49,8 @@ pub enum UiNotice {
     Sftp,
     /// 连接对话框开合变化。
     Dialog(bool),
+    /// 应用主题切换（true = 深色）。
+    Theme(bool),
 }
 
 /// `Root` 的初始界面状态（启动参数与测试夹具用）。
@@ -96,17 +90,6 @@ impl TreeIds {
     }
 }
 
-/// `<MenuBar/>` 自定义标签的句柄。
-struct MenuBarTag {
-    root: Element,
-}
-
-impl CustomWidget for MenuBarTag {
-    fn node(&self) -> Element {
-        self.root
-    }
-}
-
 /// 一条从 XML 视图取回的动作（名称 + 复合控件下标 + 新文本）。
 struct OwnedAction {
     name: String,
@@ -140,6 +123,8 @@ pub struct Root {
     sidebar_tab: usize,
     /// 连接对话框是否打开。
     dialog_open: bool,
+    /// 深色主题是否启用。
+    dark_theme: bool,
     /// SFTP 树里选中的远端项：完整路径 + 是否目录。
     pub(crate) sftp_selected: Option<(String, bool)>,
     /// 上一次读到的远端根目录：路径变化时清掉选中项。
@@ -151,8 +136,13 @@ pub struct Root {
     shell_view: Option<Built>,
     body: Element,
     status: Element,
-    hint_root: Element,
-    hint_text: Element,
+    /// 终端连接中 / 失败时展示在画布位置的说明文本。
+    hint_text: Option<Text>,
+    /// 欢迎区（无会话时显示）。
+    welcome_area: Element,
+    welcome_card: Element,
+    welcome_items: Vec<Element>,
+    welcome_actions: Vec<(Element, &'static str)>,
     terminal_surface: Option<TerminalSurface>,
     sidebar_ui: Option<SidebarUi>,
     dialog: Option<DialogUi>,
@@ -166,6 +156,7 @@ pub struct Root {
     last_sidebar_open: bool,
     last_sftp_open: bool,
     last_connected: bool,
+    last_dark_theme: bool,
 }
 
 impl Root {
@@ -179,7 +170,6 @@ impl Root {
         config: UiConfig,
     ) -> Self {
         crate::terminal_view::register(Arc::clone(&shared));
-        register_menu_bar();
         Self {
             shared,
             actions,
@@ -189,6 +179,7 @@ impl Root {
             sidebar_open: config.sidebar_open,
             sidebar_tab: config.sidebar_tab,
             dialog_open: config.dialog_open,
+            dark_theme: false,
             sftp_selected: None,
             sftp_last_path: String::new(),
             notice: None,
@@ -196,8 +187,11 @@ impl Root {
             shell_view: None,
             body: Element::default(),
             status: Element::default(),
-            hint_root: Element::default(),
-            hint_text: Element::default(),
+            hint_text: None,
+            welcome_area: Element::default(),
+            welcome_card: Element::default(),
+            welcome_items: Vec::new(),
+            welcome_actions: Vec::new(),
             terminal_surface: None,
             sidebar_ui: None,
             dialog: None,
@@ -207,6 +201,7 @@ impl Root {
             last_sidebar_open: !config.sidebar_open, // 强制首帧写入
             last_sftp_open: false,
             last_connected: false,
+            last_dark_theme: false,
         }
     }
 
@@ -285,29 +280,61 @@ impl Root {
     }
 
     fn refresh_terminal(&mut self, cx: &mut Ctx<'_>) {
-        let (screen, label) = self
+        let (screen, has_sessions, error, label, window_width) = self
             .shared
             .lock()
-            .map(|shared| (shared.screen(), shared.status_label().to_owned()))
-            .unwrap_or((Screen::Idle, String::new()));
-        let show_terminal = screen == Screen::Session;
+            .map(|shared| {
+                (
+                    shared.screen(),
+                    !shared.sessions.is_empty(),
+                    shared.active_error().to_owned(),
+                    shared.status_label().to_owned(),
+                    shared.width,
+                )
+            })
+            .unwrap_or((Screen::Idle, false, String::new(), String::new(), 640.0));
         let sessions = self.session_tabs();
+        let in_session = screen == Screen::Session;
+        let show_surface = has_sessions;
+        let show_state = has_sessions && !in_session;
+
         if let Some(surface) = self.terminal_surface.as_mut() {
-            set_visible(cx, surface.root, show_terminal);
-            if show_terminal {
+            set_visible(cx, surface.root, show_surface);
+            if show_surface {
                 surface.sync_tabs(cx, &sessions);
             }
+            // 通过 `Control` 改显隐：XML 的 `display="none"` 会在主题 sync 时重放，
+            // 直接改节点布局会被下一次 sync 覆盖。
+            if let Some(state) = surface.view.control_mut("state") {
+                state.set_visible(cx, show_state);
+            }
         }
-        set_visible(cx, self.hint_root, !show_terminal);
-        if !show_terminal {
-            let text = if screen == Screen::Connecting {
-                "正在连接…".to_owned()
-            } else if label.is_empty() {
-                "文件 > 新建连接".to_owned()
-            } else {
-                label
+        // 欢迎区只在完全没有会话时显示；会话连接中 / 失败由画布区的空态接管。
+        set_visible(cx, self.welcome_area, !has_sessions);
+
+        if show_state && let Some(text) = self.hint_text.as_ref() {
+            let (message, color) = match screen {
+                Screen::Connecting => (
+                    "正在连接…".to_owned(),
+                    cx.theme().text(TextToken::Secondary),
+                ),
+                Screen::Failed => {
+                    let message = if error.is_empty() {
+                        "连接失败".to_owned()
+                    } else {
+                        format!("连接失败\n{error}")
+                    };
+                    (message, cx.theme().error(Shade::Base))
+                }
+                Screen::Idle | Screen::Session => {
+                    (label.clone(), cx.theme().text(TextToken::Secondary))
+                }
             };
-            cx.set_text(self.hint_text, text);
+            text.set_text(cx, message);
+            text.set_color_value(cx, color);
+            let sidebar = if self.sidebar_open { 260.0 } else { 0.0 };
+            let avail = (window_width - sidebar - 64.0).clamp(200.0, 560.0);
+            cx.edit_layout(text.root, |layout| layout.max_width = Length::px(avail));
         }
         if let Ok(mut shared) = self.shared.lock() {
             shared.term_dirty = true;
@@ -388,6 +415,10 @@ impl Root {
     fn shell_action(&mut self, name: &str, value: Option<&str>, cx: &mut Ctx<'_>) -> bool {
         match name {
             "NewConnection" => self.open_dialog(cx),
+            "OpenSshDialog" => self.open_dialog_on(cx, 1),
+            "NewLocalConnection" => {
+                let _ = self.actions.send(UiAction::NewLocalConnection);
+            }
             "Disconnect" => {
                 if let Some(id) = self.active_id() {
                     let _ = self.actions.send(UiAction::Disconnect(id));
@@ -402,7 +433,34 @@ impl Root {
                 self.sidebar_open = !self.sidebar_open;
                 self.refresh_sidebar(cx);
             }
+            "ShowSavedSessions" => {
+                self.sidebar_open = true;
+                self.sidebar_tab = 0;
+                self.refresh_sidebar(cx);
+            }
             "ToggleSftp" => self.toggle_sftp(cx),
+            "ToggleTheme" => {
+                self.dark_theme = !self.dark_theme;
+                let _ = self.actions.send(UiAction::SetTheme {
+                    dark: self.dark_theme,
+                });
+            }
+            "OpenSettings" => {
+                self.set_notice("设置：暂未提供独立设置页，可通过环境变量 LIETERM_* 调整");
+            }
+            "ShowAbout" => {
+                self.set_notice("lieterm 0.1 · 基于 weaveui 的 SSH 终端 · 内置 SSH、ZMODEM、SFTP");
+            }
+            "DuplicateSession" => {
+                if let Some(id) = self.active_id() {
+                    let _ = self.actions.send(UiAction::Duplicate(id));
+                }
+            }
+            "DuplicateChannel" => {
+                if let Some(id) = self.active_id() {
+                    let _ = self.actions.send(UiAction::DuplicateChannel(id));
+                }
+            }
             "EditCommand" => {
                 self.command = value.unwrap_or_default().to_owned();
             }
@@ -456,28 +514,6 @@ impl Root {
         }
         true
     }
-
-    fn on_menu(&mut self, menu: usize, item: usize, cx: &mut Ctx<'_>) {
-        match (menu, item) {
-            (0, 0) => self.open_dialog(cx),
-            (0, 1) => {
-                let _ = self.actions.send(UiAction::Quit);
-            }
-            (1, 0) => {
-                if let Some(id) = self.active_id() {
-                    let _ = self.actions.send(UiAction::Clear(id));
-                }
-            }
-            (1, 1) => {
-                if let Some(id) = self.active_id() {
-                    let _ = self.actions.send(UiAction::Disconnect(id));
-                }
-            }
-            (1, 2) => self.toggle_sftp(cx),
-            (2, 0) => self.set_notice("lieterm 0.1 · weaveui 终端试作"),
-            _ => {}
-        }
-    }
 }
 
 /// 切一个节点的显隐（结构常驻，只改 `display`）。
@@ -491,31 +527,6 @@ fn set_visible(cx: &mut Ctx<'_>, node: Element, visible: bool) {
     });
 }
 
-/// 常驻空态提示：无会话 / 连接中时占据终端区域。
-fn build_hint(cx: &mut Ctx<'_>, parent: Element) -> (Element, Element) {
-    let holder = cx.create_child(parent, NodeData::Div);
-    cx.edit_layout(holder, |layout| {
-        layout.flex_grow = 1.0;
-        layout.direction = FlexDirection::Column;
-        layout.align_items = AlignItems::Center;
-        layout.justify_content = JustifyContent::Center;
-    });
-    let text = Text::build(cx, holder, "", FontSpec::default());
-    text.set_color(cx, TextToken::Placeholder);
-    (holder, text.root)
-}
-
-/// 注册 `<MenuBar/>` 自定义标签：菜单数据仍是代码里的 `MENUS`。
-fn register_menu_bar() {
-    weaveui::markup::register_custom(
-        "MenuBar",
-        Rc::new(|cx, parent, _attrs| {
-            let bar = MenuBar::build(cx, parent, MENUBAR_HEIGHT, MENUS);
-            Box::new(MenuBarTag { root: bar.root })
-        }),
-    );
-}
-
 impl Component for Root {
     fn build(&mut self, cx: &mut Ctx<'_>) -> Element {
         let built = weaveui::markup::build(cx, SHELL_XML);
@@ -526,12 +537,40 @@ impl Component for Root {
         self.shell_view = Some(built);
         self.mailbox = Some(cx.mailbox());
 
-        // 常驻三块：侧栏、终端面板、空态提示。顺序即 body 内的布局顺序。
+        // 侧栏（固定宽度，可开合）
         self.build_sidebar(cx, self.body, self.sidebar_tab);
-        self.terminal_surface = Some(TerminalSurface::build(cx, self.body));
-        let (hint_root, hint_text) = build_hint(cx, self.body);
-        self.hint_root = hint_root;
-        self.hint_text = hint_text;
+
+        // 主内容区：终端面板（标签栏 + 画布 / 空态）与欢迎页（中间可伸缩列）
+        let main_area = cx.create_child(self.body, NodeData::Div);
+        cx.edit_layout(main_area, |layout| {
+            layout.direction = FlexDirection::Column;
+            layout.flex_grow = 1.0;
+            layout.gap = Size::new(0.0, 0.0);
+        });
+        self.terminal_surface = Some(TerminalSurface::build(cx, main_area));
+        let state = self
+            .terminal_surface
+            .as_ref()
+            .expect("终端面板应已构建")
+            .view
+            .node("state");
+        let hint = Text::build(cx, state, "", FontSpec::default());
+        hint.set_align(cx, TextAlign::Center);
+        hint.set_color(cx, TextToken::Secondary);
+        self.hint_text = Some(hint);
+
+        // 欢迎页（无会话时显示）
+        self.welcome_area = cx.create_child(main_area, NodeData::Div);
+        cx.edit_layout(self.welcome_area, |layout| {
+            layout.flex_grow = 1.0;
+            layout.direction = FlexDirection::Column;
+            layout.align_items = AlignItems::Center;
+            layout.justify_content = JustifyContent::Center;
+            layout.padding = Edges::all(12.0);
+            layout.gap = Size::new(8.0, 0.0);
+        });
+        self.build_welcome_page(cx, self.welcome_area);
+
         self.sftp_last_path = self
             .shared
             .lock()
@@ -585,12 +624,30 @@ impl Component for Root {
             return true;
         }
 
-        // 终端标签是动态节点，没有 XML 动作：按节点身份直接切会话。
+        // 欢迎页快捷卡片是动态节点：按点击落点所在卡片派发对应动作。
+        if let RawCommand::Click { key: Some(key), .. } = command
+            && let Some(action) = self
+                .welcome_actions
+                .iter()
+                .find_map(|(root, action)| cx.belongs_to(*root, *key).then_some(*action))
+        {
+            return self.shell_action(action, None, cx);
+        }
+
+        // 终端标签是动态节点，没有 XML 动作：按节点身份直接切会话或关闭。
         if area == Some(Area::Terminal)
             && let RawCommand::Click { key: Some(key), .. } = command
-            && self.tab_click(*key)
         {
-            return true;
+            let surface = self.terminal_surface.as_ref().expect("终端面板应已构建");
+            if surface.is_close_btn(*key) {
+                if let Some(id) = surface.tab_id(*key) {
+                    let _ = self.actions.send(UiAction::CloseTab(id));
+                }
+                return true;
+            }
+            if self.tab_click(*key) {
+                return true;
+            }
         }
 
         false
@@ -602,11 +659,6 @@ impl Component for Root {
         action: &mut dyn std::any::Any,
         cx: &mut Ctx<'_>,
     ) -> bool {
-        if let Some(MenuBarAction::Selected { menu, item }) = action.downcast_ref::<MenuBarAction>()
-        {
-            self.on_menu(*menu, *item, cx);
-            return true;
-        }
         if let Some(tree_action) = action.downcast_ref::<TreeAction>() {
             if self.session_tree_id(cx) == Some(from) {
                 return self.session_tree_action(tree_action);
@@ -652,6 +704,11 @@ impl Component for Root {
                     self.close_dialog(cx);
                 }
             }
+            UiNotice::Theme(dark) => {
+                self.dark_theme = *dark;
+                self.restyle_welcome(cx);
+                self.refresh_workspace(cx);
+            }
         }
         true
     }
@@ -687,11 +744,167 @@ impl Component for Root {
                 }
                 self.last_connected = connected;
             }
+            if self.dark_theme != self.last_dark_theme {
+                if let Some(button) = shell.control_mut("btn_theme") {
+                    button.set_active(cx, self.dark_theme);
+                }
+                self.last_dark_theme = self.dark_theme;
+            }
         }
     }
 }
 
 impl Root {
+    /// 建欢迎页内容（无会话时显示在终端画布区）。
+    ///
+    /// 两列两行的紧凑卡片，宽度按 640px 窗口下侧栏展开时的剩余空间设计，
+    /// 每张卡片都是可点击入口（点击落点由 `welcome_actions` 匹配）。
+    fn build_welcome_page(&mut self, cx: &mut Ctx<'_>, parent: Element) {
+        let card = cx.create_child(parent, NodeData::Div);
+        cx.edit_layout(card, |layout| {
+            layout.width = Length::px(352.0);
+            layout.padding = Edges::all(16.0);
+            layout.gap = Size::new(10.0, 0.0);
+            layout.direction = FlexDirection::Column;
+            layout.align_items = AlignItems::Stretch;
+            layout.border = Edges::all(1.0);
+        });
+        self.welcome_card = card;
+
+        let header = cx.create_child(card, NodeData::Div);
+        cx.edit_layout(header, |layout| {
+            layout.direction = FlexDirection::Column;
+            layout.align_items = AlignItems::Center;
+            layout.gap = Size::new(4.0, 0.0);
+        });
+        let title = Text::build(
+            cx,
+            header,
+            "lieterm",
+            FontSpec {
+                size: 20.0,
+                ..FontSpec::default()
+            },
+        );
+        title.set_color(cx, TextToken::Primary);
+        let sub = Text::build(
+            cx,
+            header,
+            "SSH 终端 · 内置 ZMODEM 与 SFTP",
+            FontSpec {
+                size: 12.0,
+                ..FontSpec::default()
+            },
+        );
+        sub.set_color(cx, TextToken::Secondary);
+
+        let quick_items = [
+            ("SSH 连接", "连接远程主机", "OpenSshDialog"),
+            ("本地终端", "运行本地 shell", "NewLocalConnection"),
+            ("SFTP 文件", "浏览远端目录", "ToggleSftp"),
+            ("已保存会话", "从左侧列表连接", "ShowSavedSessions"),
+        ];
+        for pair in quick_items.chunks(2) {
+            let row = cx.create_child(card, NodeData::Div);
+            cx.edit_layout(row, |layout| {
+                layout.direction = FlexDirection::Row;
+                layout.align_items = AlignItems::Stretch;
+                layout.gap = Size::new(8.0, 0.0);
+                layout.width = Length::px(320.0);
+            });
+            for (item_title, desc, action) in pair {
+                let item = cx.create_child(row, NodeData::Div);
+                cx.edit_layout(item, |layout| {
+                    layout.width = Length::px(156.0);
+                    layout.direction = FlexDirection::Row;
+                    layout.align_items = AlignItems::Center;
+                    layout.gap = Size::new(6.0, 0.0);
+                    layout.padding = Edges::new(8.0, 10.0, 8.0, 10.0);
+                    layout.border = Edges::all(1.0);
+                });
+                cx.edit_visual(item, |visual| {
+                    visual.cursor = Cursor::Pointer;
+                });
+                let texts = cx.create_child(item, NodeData::Div);
+                cx.edit_layout(texts, |layout| {
+                    layout.direction = FlexDirection::Column;
+                    layout.flex_grow = 1.0;
+                    layout.gap = Size::new(2.0, 0.0);
+                });
+                let t = Text::build(
+                    cx,
+                    texts,
+                    *item_title,
+                    FontSpec {
+                        size: 13.0,
+                        ..FontSpec::default()
+                    },
+                );
+                t.set_color(cx, TextToken::Primary);
+                t.set_pointer_events(cx, PointerEvents::None);
+                let d = Text::build(
+                    cx,
+                    texts,
+                    *desc,
+                    FontSpec {
+                        size: 11.0,
+                        ..FontSpec::default()
+                    },
+                );
+                d.set_color(cx, TextToken::Secondary);
+                d.set_pointer_events(cx, PointerEvents::None);
+                let arrow = cx.create_child(
+                    item,
+                    NodeData::Icon {
+                        icon: Icon::ChevronRight,
+                        size: 12.0,
+                    },
+                );
+                let arrow_color = cx.theme().text(TextToken::Secondary);
+                cx.edit_visual(arrow, |visual| {
+                    visual.color = arrow_color;
+                    visual.pointer_events = PointerEvents::None;
+                });
+                self.welcome_items.push(item);
+                self.welcome_actions.push((item, *action));
+            }
+        }
+
+        let hint = Text::build(
+            cx,
+            card,
+            "拖拽选中文本 · Ctrl+Shift+C 复制 · Ctrl+N 新建连接",
+            FontSpec {
+                size: 11.0,
+                ..FontSpec::default()
+            },
+        );
+        hint.set_color(cx, TextToken::Placeholder);
+        hint.set_align(cx, TextAlign::Center);
+        self.restyle_welcome(cx);
+    }
+
+    /// 主题切换时刷新欢迎页卡片的手写视觉样式（控件文字色由各自的 `sync` 刷新）。
+    fn restyle_welcome(&self, cx: &mut Ctx<'_>) {
+        let card_bg = cx.theme().bg(BgToken::Container);
+        let card_border = cx.theme().border(BorderToken::Level1);
+        cx.edit_visual(self.welcome_card, |visual| {
+            visual.background = card_bg;
+            visual.border_color = card_border;
+            visual.corner_radius = Corners::all(8.0);
+        });
+        let item_bg = cx.theme().bg(BgToken::Component);
+        let item_border = cx.theme().border(BorderToken::Level2);
+        for &item in &self.welcome_items {
+            cx.edit_visual(item, |visual| {
+                visual.background = item_bg;
+                visual.border_color = item_border;
+                visual.corner_radius = Corners::all(6.0);
+                visual.cursor = Cursor::Pointer;
+            });
+        }
+    }
+
     /// 状态栏：由当前会话的标题 / 网格尺寸与连接标签拼成，只在变化时写 DOM。
     ///
     /// 状态文本属于界面状态，不放进 `Shared`，也就不需要宿主每帧投递通知。
@@ -699,7 +912,21 @@ impl Root {
         let Ok(shared) = self.shared.lock() else {
             return;
         };
-        let text = match shared.active_session() {
+        let zmodem_text = shared
+            .zmodem_transfer
+            .as_ref()
+            .map(|t| {
+                let dir = if t.download { "↓" } else { "↑" };
+                match t.total {
+                    Some(total) if total > 0 => {
+                        let pct = (t.transferred as f64 / total as f64 * 100.0).round() as u32;
+                        format!(" {dir} {} {pct}% ({}/{})", t.name, t.transferred, total)
+                    }
+                    _ => format!(" {dir} {} {} B", t.name, t.transferred),
+                }
+            })
+            .unwrap_or_default();
+        let raw = match shared.active_session() {
             None => self.notice.clone().unwrap_or_default(),
             Some(session) => {
                 let (title, cols, rows) = session
@@ -711,9 +938,12 @@ impl Root {
                     .notice
                     .clone()
                     .unwrap_or_else(|| shared.status_label().to_owned());
-                format!("{title}  |  {cols}×{rows}  |  {label}")
+                format!("{title}  |  {cols}×{rows}  |  {label}{zmodem_text}")
             }
         };
+        // 状态栏固定单行：按窗口宽度折算成可容纳的等宽单元格数并截断。
+        let max_cells = ((shared.width - 16.0) / 7.5).max(24.0) as usize;
+        let text = elide_line(&raw, max_cells);
         drop(shared);
         if text == self.last_status {
             return;
@@ -754,20 +984,20 @@ impl Root {
     }
 }
 
-/// 把 shell 命令解析成可执行文件路径；解析不到就原样返回交给系统查找。
-fn resolve_shell(command: &str) -> String {
-    let direct = std::path::Path::new(command);
-    if direct.is_file() {
-        return command.to_owned();
+/// 把任意长度文本压成单行并按显示单元格数截断（CJK 按 2 格计）。
+fn elide_line(text: &str, max_cells: usize) -> String {
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    let mut cells = 0usize;
+    for ch in single.chars() {
+        let width = if ch.is_ascii() { 1 } else { 2 };
+        if cells + width > max_cells {
+            out.pop();
+            out.push('…');
+            return out;
+        }
+        cells += width;
+        out.push(ch);
     }
-    let Some(paths) = std::env::var_os("PATH") else {
-        return command.to_owned();
-    };
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(command))
-        .find(|candidate| candidate.is_file())
-        .map_or_else(
-            || command.to_owned(),
-            |path| path.to_string_lossy().into_owned(),
-        )
+    out
 }

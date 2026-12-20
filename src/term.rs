@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::{
-    event::{Event, EventListener},
+    event::{Event, EventListener, WindowSize},
     grid::{Dimensions, Scroll},
     index::{Column, Line, Point as GridPoint},
     term::{Config as TermConfig, Term, cell::Flags},
@@ -140,24 +140,81 @@ pub fn init_font() -> FontConfig {
     }
 }
 
-/// 终端事件监听：当前只关心远程设置的标题（OSC 0 / 2）。
-#[derive(Clone, Default)]
-struct TitleListener {
+/// 终端事件监听：标题（OSC 0 / 2）与需要写回 PTY 的终端查询应答。
+///
+/// `alacritty_terminal` 在解析到 DA1 / DA2 / DECRQM / 颜色查询 / 文本区尺寸查询时
+/// 会同步回调这里；应答必须写回 PTY，否则 fish 等程序会一直等到超时。
+#[derive(Clone)]
+struct TerminalListener {
     title: Arc<Mutex<Option<String>>>,
+    replies: Arc<Mutex<Vec<u8>>>,
+    geometry: Arc<Mutex<WindowSize>>,
 }
 
-impl EventListener for TitleListener {
-    fn send_event(&self, event: Event) {
-        if let Event::Title(title) = event
-            && let Ok(mut slot) = self.title.lock()
-        {
-            *slot = Some(title);
+impl TerminalListener {
+    fn push_reply(&self, text: &str) {
+        if let Ok(mut replies) = self.replies.lock() {
+            replies.extend_from_slice(text.as_bytes());
         }
     }
 }
 
+impl EventListener for TerminalListener {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::Title(title) => {
+                if let Ok(mut slot) = self.title.lock() {
+                    *slot = Some(title);
+                }
+            }
+            Event::ResetTitle => {
+                if let Ok(mut slot) = self.title.lock() {
+                    *slot = None;
+                }
+            }
+            Event::PtyWrite(text) => self.push_reply(&text),
+            Event::ColorRequest(index, formatter) => {
+                let color = query_color(index);
+                let text = formatter(Rgb {
+                    r: color[0],
+                    g: color[1],
+                    b: color[2],
+                });
+                self.push_reply(&text);
+            }
+            Event::TextAreaSizeRequest(formatter) => {
+                let size = self.geometry.lock().map_or(
+                    WindowSize {
+                        num_lines: 24,
+                        num_cols: 80,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                    |geometry| *geometry,
+                );
+                let text = formatter(size);
+                self.push_reply(&text);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 颜色查询应答用的 RGB：0..=255 走调色板，256+ 是前景 / 背景 / 光标。
+fn query_color(index: usize) -> [u8; 3] {
+    match index {
+        0..=255 => indexed_color(index as u8),
+        value if value == NamedColor::Foreground as usize => DEFAULT_FG,
+        value if value == NamedColor::Background as usize => DEFAULT_BG,
+        value if value == NamedColor::Cursor as usize => DEFAULT_FG,
+        value if value == NamedColor::BrightForeground as usize => [0xff, 0xff, 0xff],
+        value if value == NamedColor::DimForeground as usize => [0x80, 0x80, 0x80],
+        _ => DEFAULT_FG,
+    }
+}
+
 pub struct Terminal {
-    term: Term<TitleListener>,
+    term: Term<TerminalListener>,
     parser: Processor,
     renderer: VelloPixmapRenderer,
     font: FontConfig,
@@ -168,6 +225,10 @@ pub struct Terminal {
     /// 跨帧复用的行缓冲（不清空分配容量）。
     row_buffer: Vec<Vec<CellView>>,
     title: Arc<Mutex<Option<String>>>,
+    /// 解析终端输出时产生的写回 PTY 的字节（DA / 颜色 / 尺寸查询应答）。
+    replies: Arc<Mutex<Vec<u8>>>,
+    /// 供文本区像素尺寸查询使用的当前网格与单元格尺寸。
+    geometry: Arc<Mutex<WindowSize>>,
     cursor_visible: bool,
     received: usize,
     /// 字形墨迹带相对格顶的偏移与高度（逻辑像素）：光标按它画，避免块光标比字高。
@@ -181,14 +242,23 @@ impl Terminal {
     pub fn new(cols: usize, rows: usize, font: FontConfig) -> Self {
         let size = TermSize { cols, rows };
         let title = Arc::new(Mutex::new(None));
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let geometry = Arc::new(Mutex::new(WindowSize {
+            num_lines: rows.min(u16::MAX as usize) as u16,
+            num_cols: cols.min(u16::MAX as usize) as u16,
+            cell_width: font.cell_width.round().clamp(1.0, f64::from(u16::MAX)) as u16,
+            cell_height: font.cell_height.round().clamp(1.0, f64::from(u16::MAX)) as u16,
+        }));
         let term = Term::new(
             TermConfig {
                 scrolling_history: SCROLLBACK_LINES,
                 ..TermConfig::default()
             },
             &size,
-            TitleListener {
+            TerminalListener {
                 title: Arc::clone(&title),
+                replies: Arc::clone(&replies),
+                geometry: Arc::clone(&geometry),
             },
         );
         Self {
@@ -206,6 +276,8 @@ impl Terminal {
             image: None,
             row_buffer: Vec::new(),
             title,
+            replies,
+            geometry,
             cursor_visible: true,
             received: 0,
             text_top: 0.0,
@@ -266,9 +338,30 @@ impl Terminal {
         self.image.clone()
     }
 
-    pub fn advance(&mut self, bytes: &[u8]) {
+    /// 推进终端解析器，返回这段输出里需要写回 PTY 的查询应答（可能为空）。
+    ///
+    /// `alacritty_terminal` 已覆盖 DA1/DA2、颜色与尺寸查询；光标位置查询（DSR `CSI 6 n`）
+    /// 上游不处理，这里在喂给解析器前按位置切分，回 `CSI row ; col R`。
+    pub fn advance(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.received += bytes.len();
-        self.parser.advance(&mut self.term, bytes);
+        let mut out = Vec::new();
+        let mut rest = bytes;
+        while let Some(pos) = rest.windows(4).position(|window| window == b"\x1b[6n") {
+            self.parser.advance(&mut self.term, &rest[..pos]);
+            let display_offset = self.term.grid().display_offset() as i32;
+            let row = (self.term.grid().cursor.point.line.0 + display_offset + 1)
+                .clamp(1, self.rows as i32);
+            let col =
+                (self.term.grid().cursor.point.column.0 as i32 + 1).clamp(1, self.cols as i32);
+            out.extend_from_slice(format!("\x1b[{row};{col}R").as_bytes());
+            rest = &rest[pos + 4..];
+        }
+        self.parser.advance(&mut self.term, rest);
+        if let Ok(mut replies) = self.replies.lock() {
+            out.extend_from_slice(&replies);
+            replies.clear();
+        }
+        out
     }
 
     /// 累计收到的字节数（诊断用）。
@@ -365,6 +458,10 @@ impl Terminal {
         self.cols = cols;
         self.rows = rows;
         let size = TermSize { cols, rows };
+        if let Ok(mut geometry) = self.geometry.lock() {
+            geometry.num_cols = cols.min(u16::MAX as usize) as u16;
+            geometry.num_lines = rows.min(u16::MAX as usize) as u16;
+        }
         self.term.resize(size);
     }
 
@@ -699,6 +796,54 @@ mod tests {
             font_size: DEFAULT_FONT_SIZE,
             cell_height: DEFAULT_CELL_HEIGHT,
         }
+    }
+
+    #[test]
+    fn replies_to_primary_and_secondary_device_attributes() {
+        let mut term = Terminal::new(20, 5, test_font(8.0));
+        assert_eq!(term.advance(b"\x1b[c"), b"\x1b[?6c".to_vec());
+        assert_eq!(term.advance(b"\x1b[0c"), b"\x1b[?6c".to_vec());
+        let secondary = term.advance(b"\x1b[>c");
+        assert!(
+            secondary.starts_with(b"\x1b[>0;") && secondary.ends_with(b";1c"),
+            "DA2 应答应带版本号: {:?}",
+            String::from_utf8_lossy(&secondary)
+        );
+    }
+
+    #[test]
+    fn replies_to_color_and_text_area_size_queries() {
+        let mut term = Terminal::new(20, 5, test_font(8.0));
+        let background = term.advance(b"\x1b]11;?\x07");
+        assert_eq!(
+            background,
+            b"\x1b]11;rgb:1c1c/1c1c/1c1c\x07".to_vec(),
+            "OSC 11 背景色查询应按当前配色应答"
+        );
+        let size = term.advance(b"\x1b[14t");
+        let cell_height = DEFAULT_CELL_HEIGHT.round() as usize;
+        assert_eq!(
+            size,
+            format!("\x1b[4;{};{}t", 5 * cell_height, 20 * 8).into_bytes(),
+            "文本区像素尺寸查询应按网格 × 单元格尺寸应答"
+        );
+    }
+
+    #[test]
+    fn replies_to_cursor_position_query() {
+        let mut term = Terminal::new(20, 5, test_font(8.0));
+        let reply = term.advance(b"abc\x1b[6n");
+        assert_eq!(reply, b"\x1b[1;4R".to_vec());
+        let reply = term.advance(b"\x1b[2;3H\x1b[6n");
+        assert_eq!(reply, b"\x1b[2;3R".to_vec());
+    }
+
+    #[test]
+    fn replies_are_drained_and_do_not_leak_between_chunks() {
+        let mut term = Terminal::new(20, 5, test_font(8.0));
+        assert!(term.advance(b"plain output").is_empty());
+        assert_eq!(term.advance(b"before\x1b[cafter"), b"\x1b[?6c".to_vec());
+        assert!(term.advance(b"more plain").is_empty());
     }
 
     #[test]

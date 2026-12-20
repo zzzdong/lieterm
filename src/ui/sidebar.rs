@@ -297,6 +297,8 @@ impl Root {
                 password: String::new(),
                 identity: (!session.identity.trim().is_empty())
                     .then(|| session.identity.trim().to_owned()),
+                jump: (!session.jump.trim().is_empty()).then(|| session.jump.trim().to_owned()),
+                jump_password: String::new(),
                 known_hosts: None,
                 cols: 80,
                 rows: 24,

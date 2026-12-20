@@ -7,4 +7,6 @@
             on-click="NewConnection"/>
   </Row>
   <Terminal id="canvas" grow="1"/>
+  <Column id="state" grow="1" align="center" justify="center" padding="24"
+          display="none"/>
 </Column>

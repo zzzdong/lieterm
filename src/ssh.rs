@@ -5,8 +5,10 @@
 //!   之后同一主机密钥变化即**拒绝连接**（防中间人）；
 //! - 连接 15s 超时；keepalive 20s × 3；
 //! - 认证顺序：指定的私钥（或 `~/.ssh/id_*`）→ 密码 → 键盘交互（密码回填）；
-//! - `~/.ssh/config` 的 `HostName` / `Port` / `User` / `IdentityFile` 作为对话框输入的兜底。
+//! - `~/.ssh/config` 的 `HostName` / `Port` / `User` / `IdentityFile` / `ProxyJump` 作为兜底；
+//! - 跳板机（ProxyJump）：支持 `[user@]host[:port]` 与逗号分隔的多跳链，经 `direct-tcpip` 转发。
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +18,7 @@ use anyhow::{Context as _, Result, bail};
 use russh::keys::PublicKeyOrCertificate;
 use russh::keys::key::PrivateKeyWithHashAlg;
 use russh::{ChannelMsg, Disconnect, client};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -32,6 +35,10 @@ pub struct ConnectOptions {
     pub password: String,
     /// 私钥路径（可空：为空时用 `~/.ssh/config` 或自动扫描 `~/.ssh/id_*`）。
     pub identity: Option<String>,
+    /// 跳板机（ProxyJump）：`[user@]host[:port]`，多跳用逗号分隔；空则读 `~/.ssh/config`。
+    pub jump: Option<String>,
+    /// 跳板机密码；为空时沿用目标连接密码。
+    pub jump_password: String,
     /// 测试用：覆盖 known_hosts 路径（生产为 `None`，走 `~/.ssh/known_hosts`）。
     pub(crate) known_hosts: Option<PathBuf>,
     pub cols: u32,
@@ -54,18 +61,225 @@ pub(crate) struct AuthOptions {
     pub user: String,
     pub password: String,
     pub identity: Option<String>,
+    pub jump: Option<String>,
+    pub jump_password: String,
     pub known_hosts: Option<PathBuf>,
 }
 
-/// 建立已认证的 SSH 会话；返回会话与用于状态栏的 `user@host:port`。
-pub(crate) async fn connect_authenticated(
-    options: AuthOptions,
-) -> Result<(client::Handle<ClientHandler>, String)> {
-    let resolved = if options.host.parse::<std::net::IpAddr>().is_ok() {
+/// 已认证连接：目标会话、状态栏标签，以及保持存活的跳板机连接句柄。
+pub(crate) struct AuthSession {
+    pub handle: client::Handle<ClientHandler>,
+    pub label: String,
+    pub jumps: Vec<client::Handle<ClientHandler>>,
+}
+
+#[derive(Debug, Clone)]
+struct JumpEndpoint {
+    host: String,
+    port: Option<u16>,
+    user: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct JumpHop {
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    identity: Option<PathBuf>,
+}
+
+/// 解析 ProxyJump 值：`[user@]host[:port]`，逗号分隔；`none` 视为无跳板机。
+fn parse_proxy_jump(raw: &str) -> Vec<JumpEndpoint> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty() && !item.eq_ignore_ascii_case("none"))
+        .filter_map(|item| {
+            let item = item
+                .strip_prefix("ssh://")
+                .unwrap_or(item)
+                .trim_end_matches('/');
+            let (user, rest) = match item.rsplit_once('@') {
+                Some((user, rest)) if !user.is_empty() && !rest.is_empty() => {
+                    (Some(user.to_owned()), rest)
+                }
+                _ => (None, item),
+            };
+            let (host, port) = if let Some(rest) = rest.strip_prefix('[') {
+                let end = rest.find(']')?;
+                let host = rest[..end].to_owned();
+                let tail = &rest[end + 1..];
+                let port = if tail.is_empty() {
+                    None
+                } else {
+                    Some(tail.strip_prefix(':')?.parse::<u16>().ok()?)
+                };
+                (host, port)
+            } else {
+                match rest.rsplit_once(':') {
+                    Some((host, port)) if !host.is_empty() && !port.is_empty() => {
+                        (host.to_owned(), Some(port.parse::<u16>().ok()?))
+                    }
+                    _ => (rest.to_owned(), None),
+                }
+            };
+            (!host.is_empty()).then_some(JumpEndpoint { host, port, user })
+        })
+        .collect()
+}
+
+fn local_username(fallback: &str) -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|user| !user.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// 解析每一跳的地址、用户、密钥与密码：跳板机凭据优先独立填写，否则复用目标凭据或 ssh config。
+fn resolve_jump_hops(
+    raw: &str,
+    target_password: &str,
+    jump_password: &str,
+    target_identity: Option<&Path>,
+    target_user: &str,
+) -> Vec<JumpHop> {
+    parse_proxy_jump(raw)
+        .into_iter()
+        .map(|endpoint| {
+            let resolved = if endpoint.host.parse::<IpAddr>().is_ok() {
+                ssh_config::Resolved::default()
+            } else {
+                ssh_config::resolve(&endpoint.host)
+            };
+            let host = resolved.hostname.unwrap_or(endpoint.host);
+            let port = endpoint.port.or(resolved.port).unwrap_or(22);
+            let user = endpoint
+                .user
+                .or(resolved.user)
+                .unwrap_or_else(|| local_username(target_user));
+            let identity = resolved
+                .identity
+                .or_else(|| target_identity.map(Path::to_path_buf));
+            let password = if jump_password.is_empty() {
+                target_password.to_owned()
+            } else {
+                jump_password.to_owned()
+            };
+            JumpHop {
+                host,
+                port,
+                user,
+                password,
+                identity,
+            }
+        })
+        .collect()
+}
+
+async fn establish_tcp(
+    config: Arc<client::Config>,
+    host: &str,
+    port: u16,
+    known: Arc<Mutex<KnownHosts>>,
+    label: String,
+) -> Result<client::Handle<ClientHandler>> {
+    let stream = match tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => bail!("连接 {label} 失败：{err}"),
+        Err(_) => bail!("连接 {label} 超时（15s）"),
+    };
+    let _ = stream.set_nodelay(true);
+    establish_stream(config, stream, host, port, known, label).await
+}
+
+async fn establish_stream<R>(
+    config: Arc<client::Config>,
+    stream: R,
+    host: &str,
+    port: u16,
+    known: Arc<Mutex<KnownHosts>>,
+    label: String,
+) -> Result<client::Handle<ClientHandler>>
+where
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let rejected = Arc::new(Mutex::new(None));
+    let handler = ClientHandler {
+        host_token: KnownHosts::host_token(host, port),
+        known,
+        rejected: Arc::clone(&rejected),
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(15),
+        client::connect_stream(config, stream, handler),
+    )
+    .await
+    {
+        Ok(Ok(session)) => Ok(session),
+        Ok(Err(err)) => {
+            let fingerprint = rejected.lock().ok().and_then(|slot| slot.clone());
+            if let Some(fingerprint) = fingerprint {
+                bail!("主机密钥不匹配（{fingerprint}）：可能存在中间人攻击，已拒绝连接");
+            }
+            bail!("连接 {label} 失败：{err}");
+        }
+        Err(_) => bail!("连接 {label} 超时（15s）"),
+    }
+}
+
+/// 按「指定私钥 / 自动扫描 → 密码 → 键盘交互」的顺序认证一个已握手的连接。
+async fn authenticate_session(
+    session: &mut client::Handle<ClientHandler>,
+    user: &str,
+    password: &str,
+    identity: Option<PathBuf>,
+) -> Result<()> {
+    let mut authenticated = false;
+    if let Some(path) = identity.or_else(scan_identity) {
+        match load_private_key(&path, password) {
+            Ok(key) => {
+                let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+                match session.authenticate_publickey(user, key).await {
+                    Ok(auth) if auth.success() => authenticated = true,
+                    Ok(_) => eprintln!("[lieterm] 公钥认证被拒绝：{}", path.display()),
+                    Err(err) => eprintln!("[lieterm] 公钥认证失败：{err}"),
+                }
+            }
+            Err(err) => eprintln!("[lieterm] 读取私钥 {} 失败：{err}", path.display()),
+        }
+    }
+    // 空密码也是合法的密码认证尝试（服务端 PermitEmptyPasswords yes 时可通过），
+    // 不能因为密码为空就跳过这一轮。
+    if !authenticated {
+        let auth = session
+            .authenticate_password(user, password)
+            .await
+            .context("密码认证失败")?;
+        authenticated = auth.success();
+    }
+    if !authenticated {
+        authenticated = keyboard_interactive(session, user, password).await?;
+    }
+    if !authenticated {
+        bail!("认证失败：公钥、密码与键盘交互均被拒绝");
+    }
+    Ok(())
+}
+
+/// 建立已认证的 SSH 会话；返回句柄、状态栏标签与跳板机连接。
+pub(crate) async fn connect_authenticated(options: AuthOptions) -> Result<AuthSession> {
+    let resolved = if options.host.parse::<IpAddr>().is_ok() {
         ssh_config::Resolved::default()
     } else {
         ssh_config::resolve(&options.host)
     };
+    let configured_jump = resolved.proxy_jump;
     let host = resolved.hostname.unwrap_or_else(|| options.host.clone());
     let port = if options.port == 22 {
         resolved.port.unwrap_or(options.port)
@@ -92,65 +306,105 @@ pub(crate) async fn connect_authenticated(
             .clone()
             .unwrap_or_else(crate::known_hosts::default_path),
     )));
-    let rejected = Arc::new(Mutex::new(None));
-    let handler = ClientHandler {
-        host_token: KnownHosts::host_token(&host, port),
-        known,
-        rejected: Arc::clone(&rejected),
-    };
-
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(20)),
         keepalive_max: 3,
         ..Default::default()
     });
-    let address = format!("{host}:{port}");
-    let mut session = match tokio::time::timeout(
-        Duration::from_secs(15),
-        client::connect(config, address.clone(), handler),
-    )
-    .await
-    {
-        Ok(Ok(session)) => session,
-        Ok(Err(err)) => {
-            let rejected = rejected.lock().ok().and_then(|slot| slot.clone());
-            if let Some(fingerprint) = rejected {
-                bail!("主机密钥不匹配（{fingerprint}）：可能存在中间人攻击，已拒绝连接");
-            }
-            bail!("连接 {address} 失败：{err}");
-        }
-        Err(_) => bail!("连接 {address} 超时（15s）"),
-    };
 
-    let mut authenticated = false;
-    if let Some(path) = identity.or_else(scan_identity) {
-        match load_private_key(&path, &options.password) {
-            Ok(key) => {
-                let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
-                match session.authenticate_publickey(&user, key).await {
-                    Ok(auth) if auth.success() => authenticated = true,
-                    Ok(_) => eprintln!("[lieterm] 公钥认证被拒绝：{}", path.display()),
-                    Err(err) => eprintln!("[lieterm] 公钥认证失败：{err}"),
-                }
-            }
-            Err(err) => eprintln!("[lieterm] 读取私钥 {} 失败：{err}", path.display()),
-        }
-    }
-    if !authenticated && !options.password.is_empty() {
-        let auth = session
-            .authenticate_password(&user, &options.password)
+    let explicit_jump = options
+        .jump
+        .as_deref()
+        .map(str::trim)
+        .filter(|jump| !jump.is_empty());
+    let jump_raw = explicit_jump.or(configured_jump.as_deref()).unwrap_or("");
+    let hops = resolve_jump_hops(
+        jump_raw,
+        &options.password,
+        &options.jump_password,
+        identity.as_deref(),
+        &user,
+    );
+
+    let mut jump_handles: Vec<client::Handle<ClientHandler>> = Vec::new();
+    for (index, hop) in hops.iter().enumerate() {
+        let label = format!("跳板机 {}@{}:{}", hop.user, hop.host, hop.port);
+        let mut session = if index == 0 {
+            establish_tcp(
+                config.clone(),
+                &hop.host,
+                hop.port,
+                Arc::clone(&known),
+                label,
+            )
+            .await?
+        } else {
+            let previous = jump_handles.last().expect("上一跳连接存在");
+            let channel = tokio::time::timeout(
+                Duration::from_secs(15),
+                previous.channel_open_direct_tcpip(
+                    hop.host.clone(),
+                    u32::from(hop.port),
+                    "127.0.0.1",
+                    0,
+                ),
+            )
             .await
-            .context("密码认证失败")?;
-        authenticated = auth.success();
-    }
-    if !authenticated {
-        authenticated = keyboard_interactive(&mut session, &user, &options.password).await?;
-    }
-    if !authenticated {
-        bail!("认证失败：公钥、密码与键盘交互均被拒绝");
+            .with_context(|| format!("经上一跳连接 {}:{} 超时", hop.host, hop.port))?
+            .with_context(|| format!("经上一跳打不开到 {}:{} 的转发通道", hop.host, hop.port))?;
+            establish_stream(
+                config.clone(),
+                channel.into_stream(),
+                &hop.host,
+                hop.port,
+                Arc::clone(&known),
+                label,
+            )
+            .await?
+        };
+        authenticate_session(&mut session, &hop.user, &hop.password, hop.identity.clone())
+            .await
+            .with_context(|| format!("跳板机 {}@{}:{}", hop.user, hop.host, hop.port))?;
+        jump_handles.push(session);
     }
 
-    Ok((session, format!("{user}@{host}:{port}")))
+    let target_label = format!("{host}:{port}");
+    let mut session = if let Some(previous) = jump_handles.last() {
+        let channel = tokio::time::timeout(
+            Duration::from_secs(15),
+            previous.channel_open_direct_tcpip(host.clone(), u32::from(port), "127.0.0.1", 0),
+        )
+        .await
+        .with_context(|| format!("经跳板机连接 {target_label} 超时"))?
+        .with_context(|| format!("经跳板机打不开到 {target_label} 的转发通道"))?;
+        establish_stream(
+            config,
+            channel.into_stream(),
+            &host,
+            port,
+            Arc::clone(&known),
+            target_label,
+        )
+        .await?
+    } else {
+        establish_tcp(config, &host, port, known, target_label).await?
+    };
+    authenticate_session(&mut session, &user, &options.password, identity).await?;
+
+    let label = if hops.is_empty() {
+        format!("{user}@{host}:{port}")
+    } else {
+        let chain: Vec<String> = hops
+            .iter()
+            .map(|hop| format!("{}@{}:{}", hop.user, hop.host, hop.port))
+            .collect();
+        format!("{user}@{host}:{port} via {}", chain.join(" → "))
+    };
+    Ok(AuthSession {
+        handle: session,
+        label,
+        jumps: jump_handles,
+    })
 }
 impl client::Handler for ClientHandler {
     type Error = anyhow::Error;
@@ -201,14 +455,21 @@ impl client::Handler for ClientHandler {
 #[derive(Clone)]
 pub struct SshConnection {
     handle: Arc<AsyncMutex<client::Handle<ClientHandler>>>,
+    /// 跳板机连接句柄：随所有 channel 的生命周期保持存活，最后一个引用释放后关闭。
+    _jumps: Arc<Vec<client::Handle<ClientHandler>>>,
     label: String,
     channels: Arc<AtomicUsize>,
 }
 
 impl SshConnection {
-    fn new(handle: client::Handle<ClientHandler>, label: String) -> Self {
+    fn new(
+        handle: client::Handle<ClientHandler>,
+        label: String,
+        jumps: Vec<client::Handle<ClientHandler>>,
+    ) -> Self {
         Self {
             handle: Arc::new(AsyncMutex::new(handle)),
+            _jumps: Arc::new(jumps),
             label: label.clone(),
             channels: Arc::new(AtomicUsize::new(0)),
         }
@@ -305,9 +566,14 @@ impl SshConnection {
                         None => break,
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_secs(zmodem::TIMEOUT_SECONDS)), if matches!(state, Some(Zmodem::Active(_))) => {
-                    if let Some(Zmodem::Active(transfer)) = state.as_mut() {
+                _ = tokio::time::sleep(Duration::from_secs(zmodem::TIMEOUT_SECONDS)), if matches!(state, Some(Zmodem::Active(_, _))) => {
+                    if let Some(Zmodem::Active(transfer, transferred)) = state.as_mut() {
                         let out = transfer.timeout();
+                        *transferred += out.len() as u64;
+                        bridge.notify(SshEvent::ZmodemTransferProgress {
+                            transferred: *transferred,
+                            total: None,
+                        });
                         write(&mut channel, out).await?;
                         settle(&mut channel, bridge, &mut state).await?;
                     }
@@ -335,7 +601,7 @@ type SshChannel = russh::Channel<client::Msg>;
 /// 终端里进行中的 ZMODEM：等用户选文件 / 目录，或正在传。
 enum Zmodem {
     Awaiting { role: zmodem::Role, wire: Vec<u8> },
-    Active(Box<zmodem::Transfer>),
+    Active(Box<zmodem::Transfer>, u64),
 }
 
 async fn write(channel: &mut SshChannel, bytes: Vec<u8>) -> Result<()> {
@@ -363,8 +629,13 @@ async fn receive(
         }
         return Ok(());
     }
-    if let Some(Zmodem::Active(transfer)) = state.as_mut() {
+    if let Some(Zmodem::Active(transfer, transferred)) = state.as_mut() {
         let out = transfer.feed(data);
+        *transferred += out.len() as u64;
+        bridge.notify(SshEvent::ZmodemTransferProgress {
+            transferred: *transferred,
+            total: None,
+        });
         drive(channel, transfer, out).await?;
         return settle(channel, bridge, state).await;
     }
@@ -403,15 +674,34 @@ async fn choose_upload(
         bridge.notify(SshEvent::ZmodemNotice("已取消 ZMODEM 上传".to_owned()));
         return Ok(());
     }
+    let upload_name = files
+        .first()
+        .map(|p| {
+            p.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default();
     match zmodem::Transfer::upload(files) {
         Ok(mut transfer) => {
             // 等待选择期间对端可能重发多次 ZRINIT，只喂第一帧。
             let out = transfer.feed(zmodem::first_frame(&wire));
+            let transferred = out.len() as u64;
             drive(channel, &mut transfer, out).await?;
+            bridge.notify(SshEvent::ZmodemTransferProgress {
+                transferred,
+                total: None,
+            });
             if transfer.is_done() {
+                bridge.notify(SshEvent::ZmodemTransferFinished);
                 bridge.notify(SshEvent::ZmodemNotice(transfer.summary()));
             } else {
-                *state = Some(Zmodem::Active(Box::new(transfer)));
+                bridge.notify(SshEvent::ZmodemTransferStarted {
+                    name: upload_name,
+                    download: false,
+                });
+                *state = Some(Zmodem::Active(Box::new(transfer), transferred));
             }
         }
         Err(err) => {
@@ -446,11 +736,21 @@ async fn choose_download(
             // 接收端在构造时就排好了 ZRINIT；触发检测的 ZRQINIT 直接丢掉，
             // 否则会再回一个 ZRINIT，让对端重复发 ZFILE。
             let out = transfer.poll();
+            let transferred = out.len() as u64;
             drive(channel, &mut transfer, out).await?;
+            bridge.notify(SshEvent::ZmodemTransferProgress {
+                transferred,
+                total: None,
+            });
             if transfer.is_done() {
+                bridge.notify(SshEvent::ZmodemTransferFinished);
                 bridge.notify(SshEvent::ZmodemNotice(transfer.summary()));
             } else {
-                *state = Some(Zmodem::Active(Box::new(transfer)));
+                bridge.notify(SshEvent::ZmodemTransferStarted {
+                    name: "下载中".to_owned(),
+                    download: true,
+                });
+                *state = Some(Zmodem::Active(Box::new(transfer), transferred));
             }
         }
         Err(err) => {
@@ -469,11 +769,12 @@ async fn cancel(
     message: &str,
 ) -> Result<()> {
     let bytes = match state.take() {
-        Some(Zmodem::Active(mut transfer)) => transfer.abort(),
+        Some(Zmodem::Active(mut transfer, _)) => transfer.abort(),
         Some(Zmodem::Awaiting { .. }) => zmodem::CANCEL.to_vec(),
         None => Vec::new(),
     };
     write(channel, bytes).await?;
+    bridge.notify(SshEvent::ZmodemTransferFinished);
     bridge.notify(SshEvent::ZmodemNotice(message.to_owned()));
     Ok(())
 }
@@ -503,14 +804,21 @@ async fn settle(
     bridge: &Bridge,
     state: &mut Option<Zmodem>,
 ) -> Result<()> {
-    let done = if let Some(Zmodem::Active(transfer)) = state.as_mut() {
+    let (done, summary) = if let Some(Zmodem::Active(transfer, _)) = state.as_mut() {
         drive(channel, transfer, Vec::new()).await?;
-        transfer.is_done()
+        let done = transfer.is_done();
+        let summary = transfer.summary().to_owned();
+        (done, Some(summary))
     } else {
-        false
+        (false, None)
     };
-    if done && let Some(Zmodem::Active(transfer)) = state.take() {
-        bridge.notify(SshEvent::ZmodemNotice(transfer.summary()));
+    if done {
+        if let Some(Zmodem::Active(_, _)) = state.take() {
+            bridge.notify(SshEvent::ZmodemTransferFinished);
+        }
+        if let Some(summary) = summary {
+            bridge.notify(SshEvent::ZmodemNotice(summary));
+        }
     }
     Ok(())
 }
@@ -529,12 +837,14 @@ pub fn spawn(
             user: options.user.clone(),
             password: options.password.clone(),
             identity: options.identity.clone(),
+            jump: options.jump.clone(),
+            jump_password: options.jump_password.clone(),
             known_hosts: options.known_hosts.clone(),
         })
         .await
         {
-            Ok((session, label)) => {
-                let connection = Arc::new(SshConnection::new(session, label));
+            Ok(auth) => {
+                let connection = Arc::new(SshConnection::new(auth.handle, auth.label, auth.jumps));
                 on_ready(Arc::clone(&connection));
                 bridge.notify(SshEvent::Connected(connection.label().to_owned()));
                 if let Err(err) = connection
@@ -624,6 +934,27 @@ mod tests {
     use russh::server;
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn proxy_jump_spec_parses_user_port_ipv6_and_chain() {
+        let hops = parse_proxy_jump("ops@bastion:2222, jump2");
+        assert_eq!(hops.len(), 2);
+        assert_eq!(hops[0].user.as_deref(), Some("ops"));
+        assert_eq!(hops[0].host, "bastion");
+        assert_eq!(hops[0].port, Some(2222));
+        assert_eq!(hops[1].user, None);
+        assert_eq!(hops[1].host, "jump2");
+        assert_eq!(hops[1].port, None);
+
+        let uri = parse_proxy_jump("ssh://alice@[2001:db8::1]:2200/");
+        assert_eq!(uri.len(), 1);
+        assert_eq!(uri[0].user.as_deref(), Some("alice"));
+        assert_eq!(uri[0].host, "2001:db8::1");
+        assert_eq!(uri[0].port, Some(2200));
+
+        assert!(parse_proxy_jump("").is_empty());
+        assert!(parse_proxy_jump("none").is_empty());
+    }
 
     /// 内存 SSH 服务器：接受 tester/secret，开 PTY + shell 后发 banner 并回显输入。
     struct TestServer;
@@ -721,6 +1052,8 @@ mod tests {
             user: "tester".to_owned(),
             password: "secret".to_owned(),
             identity: Some(temp.join("no-key").to_string_lossy().into_owned()),
+            jump: None,
+            jump_password: String::new(),
             known_hosts: Some(known.clone()),
             cols: 80,
             rows: 24,
@@ -762,7 +1095,12 @@ mod tests {
                 })) => panic!("SSH 错误：{err}"),
                 Ok(Some(SessionEvent {
                     event:
-                        SshEvent::ZmodemRequest { .. } | SshEvent::ZmodemNotice(_) | SshEvent::Closed,
+                        SshEvent::ZmodemRequest { .. }
+                        | SshEvent::ZmodemNotice(_)
+                        | SshEvent::ZmodemTransferStarted { .. }
+                        | SshEvent::ZmodemTransferProgress { .. }
+                        | SshEvent::ZmodemTransferFinished
+                        | SshEvent::Closed,
                     ..
                 }))
                 | Ok(None)

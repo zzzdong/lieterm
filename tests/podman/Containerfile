@@ -1,0 +1,34 @@
+FROM docker.io/library/debian:trixie-slim
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       openssh-server openssh-client bash \
+    && rm -rf /var/lib/apt/lists/*
+
+# 四个测试账号：密码、公钥、keyboard-interactive、空密码。
+RUN useradd -m -s /bin/bash tester && echo 'tester:secret' | chpasswd \
+    && useradd -m -s /bin/bash keyuser && passwd -l keyuser \
+    && useradd -m -s /bin/bash kbduser && echo 'kbduser:kbdsecret' | chpasswd \
+    && useradd -m -s /bin/bash emptyuser && passwd -d emptyuser
+
+# 主机密钥与客户端测试密钥在构建时生成，测试镜像不提交任何私钥。
+RUN mkdir -p /etc/ssh/testkeys \
+    && ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/testkeys/host_ed25519 \
+    && ssh-keygen -q -t rsa -b 2048 -N '' -f /etc/ssh/testkeys/host_rsa \
+    && ssh-keygen -q -t ecdsa -N '' -f /etc/ssh/testkeys/host_ecdsa \
+    && ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/testkeys/id_ed25519 \
+    && chmod 600 /etc/ssh/testkeys/host_* /etc/ssh/testkeys/id_ed25519 \
+    && mkdir -p /home/keyuser/.ssh \
+    && cp /etc/ssh/testkeys/id_ed25519.pub /home/keyuser/.ssh/authorized_keys \
+    && chown -R keyuser:keyuser /home/keyuser/.ssh \
+    && chmod 700 /home/keyuser/.ssh \
+    && chmod 600 /home/keyuser/.ssh/authorized_keys
+
+COPY sshd_config_full /etc/ssh/sshd_config_full
+COPY sshd_config_kbd /etc/ssh/sshd_config_kbd
+COPY sshd_config_none /etc/ssh/sshd_config_none
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh && mkdir -p /run/sshd
+
+EXPOSE 2222 2223 2224
+ENTRYPOINT ["/entrypoint.sh"]

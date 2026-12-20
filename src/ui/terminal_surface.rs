@@ -13,11 +13,12 @@ use super::Root;
 use crate::app::UiAction;
 use crate::session::{SessionId, SessionKind};
 
-/// 一个会话标签：命中节点、文案句柄与所属会话。
+/// 一个会话标签：命中节点、文案句柄、关闭按钮与所属会话。
 struct TabRow {
     id: SessionId,
     row: Element,
     label: Text,
+    close_btn: Element,
 }
 
 /// 终端画面：布局内的图像节点 + 覆盖其上的被动键盘捕获面 + 标签右键菜单。
@@ -85,17 +86,26 @@ impl TerminalSurface {
         self.tabs = tabs;
     }
 
-    fn tab_id(&self, node: Element) -> Option<SessionId> {
+    pub(super) fn tab_id(&self, node: Element) -> Option<SessionId> {
         self.tabs
             .iter()
-            .find(|tab| tab.row == node)
+            .find(|tab| tab.row == node || tab.close_btn == node)
             .map(|tab| tab.id)
+    }
+
+    /// 点击目标是否为标签的关闭按钮。
+    pub(super) fn is_close_btn(&self, node: Element) -> bool {
+        self.tabs.iter().any(|tab| tab.close_btn == node)
     }
 }
 
 impl TabRow {
     fn build(cx: &mut Ctx<'_>, parent: Element, id: SessionId) -> Self {
         let row = cx.create_child(parent, NodeData::Div);
+        cx.edit_layout(row, |layout| {
+            layout.direction = FlexDirection::Row;
+            layout.align_items = AlignItems::Center;
+        });
         let label = Text::build(
             cx,
             row,
@@ -106,7 +116,26 @@ impl TabRow {
             },
         );
         label.set_pointer_events(cx, PointerEvents::None);
-        Self { id, row, label }
+        let close_btn = cx.create_child(
+            row,
+            NodeData::Icon {
+                icon: weaveui::dom::Icon::Close,
+                size: 12.0,
+            },
+        );
+        cx.edit_layout(close_btn, |layout| {
+            layout.margin = Edges::new(6.0, 0.0, 0.0, 6.0);
+        });
+        cx.edit_visual(close_btn, |visual| {
+            visual.cursor = Cursor::Pointer;
+            visual.pointer_events = PointerEvents::Auto;
+        });
+        Self {
+            id,
+            row,
+            label,
+            close_btn,
+        }
     }
 }
 
@@ -118,6 +147,11 @@ fn update_tab(cx: &mut Ctx<'_>, tab: &mut TabRow, title: &str, active: bool) {
     };
     tab.label.set_text(cx, label);
     apply_tab_style(cx, tab, active);
+    // 只有活动标签才显示关闭按钮，避免每个标签都有悬浮的 ×。
+    let show_close = active;
+    cx.edit_visual(tab.close_btn, |visual| {
+        visual.opacity = if show_close { 1.0 } else { 0.0 };
+    });
 }
 
 fn apply_tab_style(cx: &mut Ctx<'_>, tab: &TabRow, active: bool) {

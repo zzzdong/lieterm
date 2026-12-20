@@ -35,6 +35,7 @@ fn saved_session(name: &str, folder: &str, kind: u8, host: &str) -> SavedSession
         port: 22,
         user: "root".to_owned(),
         identity: String::new(),
+        jump: String::new(),
     }
 }
 
@@ -49,6 +50,7 @@ fn seed_session(shared: &mut Shared, screen: Screen, title: &str) {
         input: Arc::new(Mutex::new(None)),
         screen,
         connection: None,
+        error: None,
     });
     shared.active = Some(1);
     shared.next_session_id = 2;
@@ -247,39 +249,34 @@ fn idle_view_prompts_for_a_new_connection() {
     let (mut runtime, _) = runtime_with(Screen::Idle, "", false);
     let root = runtime.store().root();
     assert!(!runtime.focus_passive(), "没有会话时没有捕获面");
-    assert!(
-        has_text(runtime.store(), root, "文件 > 新建连接"),
-        "空页提示入口"
-    );
+    for label in ["SSH 连接", "本地终端", "SFTP 文件", "已保存会话"] {
+        assert!(
+            has_text(runtime.store(), root, label),
+            "欢迎页缺少快捷入口 {label}"
+        );
+    }
 }
 
 #[test]
 fn layout_declares_toolbar_sidebar_tabs_and_command_bar() {
     let (runtime, _) = runtime_with(Screen::Session, "lieterm | 80×24", false);
     let root = runtime.store().root();
-    for label in [
-        "新建连接",
-        "断开",
-        "清屏",
-        "SFTP",
-        "会话",
-        "发送",
-        "日期",
-        "帮助",
-    ] {
+    for label in ["会话", "SFTP", "发送", "日期", "帮助"] {
         assert!(has_text(runtime.store(), root, label), "布局缺少 {label}");
     }
-    // 侧栏开关是纯图标按钮，文案只在 tooltip 上。
     let mut nodes = Vec::new();
     walk(runtime.store(), root, &mut nodes);
-    assert!(
-        nodes.iter().any(|node| runtime
-            .store()
-            .get(*node)
-            .and_then(|n| n.tooltip())
-            .is_some_and(|tip| tip.contains("侧栏"))),
-        "布局缺少侧栏开关（tooltip）"
-    );
+    let tooltips: Vec<String> = nodes
+        .iter()
+        .filter_map(|node| runtime.store().get(*node).and_then(|n| n.tooltip()))
+        .map(|tip| tip.to_string())
+        .collect();
+    for needle in ["新建连接", "断开连接", "清屏", "侧栏", "SFTP"] {
+        assert!(
+            tooltips.iter().any(|tip| tip.contains(needle)),
+            "工具栏缺少 {needle} 入口（tooltip）"
+        );
+    }
 }
 
 #[test]
@@ -298,7 +295,10 @@ fn dialog_is_modal_and_offers_local_and_ssh_tabs() {
 fn dialog_groups_fields_and_hierarchizes_actions() {
     let (mut runtime, _) = runtime_with(Screen::Idle, "", true);
     let modal = runtime.store().overlays()[0].root;
-    for label in ["基本信息", "终端", "当前 Shell：PowerShell 7"] {
+    let detected = local::detect_shells();
+    assert!(!detected.is_empty(), "应探测到至少一个本地 shell");
+    let summary = format!("当前 Shell：{}", detected[0].name);
+    for label in ["基本信息", "终端", summary.as_str()] {
         assert!(
             has_text(runtime.store(), modal, label),
             "本地页缺少 {label}"
@@ -322,7 +322,14 @@ fn dialog_groups_fields_and_hierarchizes_actions() {
     click_ssh_tab(&mut runtime);
     runtime.run_frame(&mut host, 0.016);
     let modal = runtime.store().overlays()[0].root;
-    for label in ["连接信息", "认证", "端口默认 22", "填写主机后即可连接"] {
+    for label in [
+        "连接信息",
+        "认证",
+        "端口默认 22",
+        "跳板机",
+        "跳板密码",
+        "填写主机后即可连接",
+    ] {
         assert!(
             has_text(runtime.store(), modal, label),
             "SSH 页缺少 {label}"
@@ -414,6 +421,7 @@ fn terminal_tab_bar_shows_every_session() {
         input: Arc::new(Mutex::new(None)),
         screen: Screen::Session,
         connection: None,
+        error: None,
     });
     let shared = Arc::new(Mutex::new(shared));
     let (actions, _rx) = std_mpsc::channel();
@@ -435,12 +443,160 @@ fn terminal_tab_bar_shows_every_session() {
     assert!(has_text(runtime.store(), root, "second"), "缺少第二个标签");
 }
 
+/// 连接失败：标签栏仍在、错误展示在画布空态区，状态栏只保留短状态。
 #[test]
-fn menu_bar_declares_the_three_menus() {
-    let (runtime, _) = runtime_with(Screen::Idle, "", false);
+fn failed_session_shows_error_outside_status_bar() {
+    let mut shared = Shared {
+        width: 640.0,
+        height: 400.0,
+        ..Shared::default()
+    };
+    seed_session(&mut shared, Screen::Failed, "本地 bash");
+    let long_error = format!(
+        "启动本地 shell 失败: Unable to spawn C:\\Program Files\\Git\\bin\\bash.exe because: {}",
+        "No viable candidates found in PATH /very/long/path/entry:".repeat(6)
+    );
+    shared.sessions[0].error = Some(long_error.clone());
+    let shared = Arc::new(Mutex::new(shared));
+    let (actions, _rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
     let root = runtime.store().root();
-    for label in ["文件", "会话", "帮助"] {
-        assert!(has_text(runtime.store(), root, label), "菜单栏缺少 {label}");
+    assert!(
+        has_text(runtime.store(), root, "本地 bash"),
+        "标签栏仍应显示会话"
+    );
+    assert!(
+        has_text(runtime.store(), root, "连接失败"),
+        "空态区应显示失败标题"
+    );
+    assert!(
+        has_text(runtime.store(), root, "启动本地 shell 失败"),
+        "失败原因应展示在内容区"
+    );
+
+    let mut nodes = Vec::new();
+    walk(runtime.store(), root, &mut nodes);
+    let status = nodes
+        .into_iter()
+        .filter_map(|node| match runtime.store().get(node).map(|n| n.data()) {
+            Some(NodeData::Text { content, .. }) => Some(content.to_string()),
+            _ => None,
+        })
+        .find(|text| text.contains("80×24") && text.contains("连接失败"))
+        .expect("状态栏文本存在");
+    assert!(
+        !status.contains(&long_error) && status.chars().count() <= 90,
+        "状态栏不应溢出长错误：{status}"
+    );
+    assert!(status.contains("连接失败"), "状态栏应显示短状态");
+}
+
+/// 欢迎页快捷卡片必须真的能触发动作，而不是只画了可点击样式。
+#[test]
+fn welcome_quick_item_click_dispatches_action() {
+    let shared = Arc::new(Mutex::new(Shared {
+        width: 640.0,
+        height: 400.0,
+        ..Shared::default()
+    }));
+    let (actions, rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+
+    let text = find_exact_text_node(runtime.store(), runtime.store().root(), "本地终端")
+        .expect("欢迎页有本地终端入口");
+    let center = runtime
+        .store()
+        .get(text)
+        .expect("入口文本存在")
+        .layout()
+        .bounds()
+        .center();
+    runtime.pointer_down(center.x, center.y);
+    runtime.pointer_up(center.x, center.y);
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+    assert!(
+        matches!(rx.try_recv(), Ok(UiAction::NewLocalConnection)),
+        "点击本地终端卡片应发出新建本地会话动作"
+    );
+}
+
+/// 视觉探针：设置 `LIETERM_PROBE_PNG=1` 时导出失败态截图。
+#[test]
+fn failed_state_probe_png() {
+    if std::env::var_os("LIETERM_PROBE_PNG").is_none() {
+        return;
+    }
+    let mut shared = Shared {
+        width: 640.0,
+        height: 400.0,
+        ..Shared::default()
+    };
+    seed_session(&mut shared, Screen::Failed, "本地 bash");
+    shared.sessions[0].error = Some(
+        "启动本地 shell 失败: Unable to spawn /usr/bin/bash because: No viable candidates found in PATH /usr/local/bin:/usr/bin:/bin".to_owned(),
+    );
+    let shared = Arc::new(Mutex::new(shared));
+    let (actions, _rx) = std_mpsc::channel();
+    let mut runtime = Runtime::new(640, 400);
+    runtime.ui_mut().set_theme(UiTheme::light());
+    runtime.mount(Root::with_config(
+        shared,
+        actions,
+        UiConfig {
+            dialog_open: false,
+            ..UiConfig::default()
+        },
+    ));
+    let mut host = NoHost::default();
+    runtime.run_frame(&mut host, 0.016);
+    runtime.run_frame(&mut host, 0.016);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/out");
+    std::fs::create_dir_all(&dir).expect("创建目录");
+    let out = dir.join("failed_probe.png");
+    std::fs::write(&out, runtime.frame().to_png()).expect("写 PNG");
+    println!("wrote {}", out.display());
+}
+
+#[test]
+fn app_header_exposes_theme_settings_and_about() {
+    let (runtime, _) = runtime_with(Screen::Idle, "", false);
+    let mut nodes = Vec::new();
+    walk(runtime.store(), runtime.store().root(), &mut nodes);
+    let tooltips: Vec<String> = nodes
+        .iter()
+        .filter_map(|node| runtime.store().get(*node).and_then(|n| n.tooltip()))
+        .map(|tip| tip.to_string())
+        .collect();
+    for needle in ["主题", "设置", "关于"] {
+        assert!(
+            tooltips.iter().any(|tip| tip.contains(needle)),
+            "顶栏缺少 {needle} 入口"
+        );
     }
 }
 
@@ -1347,12 +1503,40 @@ fn keys_on_the_capture_are_encoded_and_sent_to_the_session() {
 }
 
 #[test]
+fn terminal_queries_are_answered_on_the_session_input_channel() {
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut shared = Shared::default();
+    seed_session(&mut shared, Screen::Session, "fish");
+    *shared.sessions[0].input.lock().expect("input slot") = Some(input_tx);
+
+    write_terminal_output(&shared.sessions[0], b"\x1b[?u\x1b]11;?\x1b\\\x1b[0c");
+
+    let mut replies = Vec::new();
+    while let Ok(UiEvent::Input(bytes)) = input_rx.try_recv() {
+        replies.extend_from_slice(&bytes);
+    }
+    assert!(
+        replies.windows(3).any(|w| w == b"?6c"),
+        "fish 的 Primary DA 查询应写回应答: {:?}",
+        String::from_utf8_lossy(&replies)
+    );
+    assert!(
+        replies.windows(7).any(|w| w == b"rgb:1c1"),
+        "背景色查询也应得到 rgb 应答: {:?}",
+        String::from_utf8_lossy(&replies)
+    );
+}
+
+#[test]
 fn dialog_uses_select_for_local_shell() {
     let (mut runtime, _) = runtime_with(Screen::Idle, "", true);
     let mut host = NoHost::default();
     let modal = runtime.store().overlays()[0].root;
-    let trigger_label = find_exact_text_node(runtime.store(), modal, "PowerShell 7")
-        .expect("Select 应显示当前 Shell");
+    let shells = local::detect_shells();
+    assert!(!shells.is_empty(), "应探测到至少一个本地 shell");
+    let first = &shells[0];
+    let trigger_label = find_exact_text_node(runtime.store(), modal, &first.name)
+        .expect("Select 应显示探测到的默认 Shell");
     let trigger = parent_of(runtime.store(), modal, trigger_label).expect("Select 触发器存在");
     let name_label = find_exact_text_node(runtime.store(), modal, "名称").expect("名称字段存在");
     let name_box = parent_of(runtime.store(), modal, name_label).expect("标签容器存在");
@@ -1389,7 +1573,9 @@ fn dialog_uses_select_for_local_shell() {
     assert_eq!(runtime.store().overlays().len(), 2, "Select 应展开独立浮层");
 
     let menu = runtime.store().overlays()[1].root;
-    let option_label = find_exact_text_node(runtime.store(), menu, "Git Bash").expect("选项存在");
+    let target = shells.get(1).unwrap_or(first);
+    let option_label =
+        find_exact_text_node(runtime.store(), menu, &target.name).expect("探测到的选项存在");
     let option = parent_of(runtime.store(), menu, option_label).expect("选项行存在");
     let center = runtime
         .store()
@@ -1409,7 +1595,11 @@ fn dialog_uses_select_for_local_shell() {
     );
     let modal = runtime.store().overlays()[0].root;
     assert!(
-        has_text(runtime.store(), modal, "当前 Shell：Git Bash"),
+        has_text(
+            runtime.store(),
+            modal,
+            &format!("当前 Shell：{}", target.name)
+        ),
         "摘要应跟随 Select 的选择更新"
     );
 }
