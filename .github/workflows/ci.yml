@@ -42,7 +42,8 @@ jobs:
             libxcb-shape0-dev \
             libxrandr-dev \
             libxi-dev \
-            libxcursor-dev
+            libxcursor-dev \
+            libfontconfig-dev
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
